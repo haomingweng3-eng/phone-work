@@ -481,18 +481,20 @@ def test_7_dsh_bridge_context_compaction_and_5g_tunnel_security():
         container = app.state.container
 
         with TestClient(app) as client:
-            # 1. Stage 3 DSH status & Cordis overlay YAML generation (mounting grokbot-bridge + enabled MCPs)
+            # 1. DSH SDK exposes only tools dispatched through the workstation.
+            from app.dsh_bridge import sdk_patch
             ds = client.get("/api/dsh/status").json()
             assert "installed" in ds and ds["package"] == "@deepseek-ai/dsh"
-            patch_path = container.dsh_bridge.write_overlay_patch("Guide", "全能助手")
-            patch_txt = patch_path.read_text(encoding="utf-8")
-            assert "mcp-grokbot-bridge" in patch_txt and "mcp-12306" in patch_txt and "mcp-fetch" in patch_txt
+            patch = sdk_patch("http://localhost/v1","demo")
+            disabled = {p["id"] for p in patch if p.get("disabled")}
+            assert {"persistent-pwsh","persistent-bash","tool-fs"} <= disabled
+            assert "dsh_tools.mjs" in json.dumps(patch)
 
-            # 2. Switch agent_engine to 'dsh' -> when DSH is absent, transparently falls back to native_mcp!
+            # 2. Scripted planners are independent of the user's selected live engine.
             cfg = client.put("/api/config", json={"agent_engine": "dsh"}).json()
             assert cfg["agent_engine"] == "dsh"
             container.runner.planner = ScriptedPlanner([
-                PlannerDecision(kind="done", content="DSH 未安装时已无缝回退至内置引擎完成任务。"),
+                PlannerDecision(kind="done", content="测试完成。"),
             ])
             r = client.post("/api/threads/thread-bot-guide/messages", json={"text": "测试双引擎回退"}).json()
             for _ in range(50):
@@ -1151,39 +1153,135 @@ def test_m8_diagnostics(tmp_path):
         assert "sk-test" not in response.text and "pairing_code" not in response.text
 
 
-def test_m8_dsh_stream_cancel_and_result(tmp_path, monkeypatch):
-    import sys
+def test_dsh_sdk_workstation(tmp_path, monkeypatch):
+    """Real DSH + local model fixture + real browser. No paid requests or user data."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import pytest
     app = _make_test_app(tmp_path)
     c = app.state.container
-    c.db.set_setting("agent_engine", "dsh")
-    script = tmp_path / "stream.py"
-    script.write_text("""import sys, time, subprocess
-print('{"type":"tool_call","name":"test_weather"}', flush=True)
-print('Phase: checking', file=sys.stderr, flush=True)
-if sys.argv[-1].startswith("cancel"):
-    subprocess.Popen([sys.executable, "-c", "import time;time.sleep(30)"])
-    time.sleep(30)
-print('{"type":"final","content":"done now"}', flush=True)
-""", encoding="utf8")
-    monkeypatch.setattr(c.dsh_bridge, "_find_dsh_command", lambda: (sys.executable, [str(script)], "test"))
-    with TestClient(app) as client:
-        tid = "thread-bot-guide"
-        run_id = client.post(f"/api/threads/{tid}/messages", json={"text": "cancel me"}).json()["run_id"]
-        for _ in range(100):
-            labels = [x["payload"]["step"]["label"] for x in c.db.list_events_after(0) if x["type"] == "run.step"]
-            if "DSH · test_weather" in labels and "DSH · Phase: checking" in labels:
-                break
+    if not c.dsh_bridge.status()["installed"]:
+        pytest.skip("install @deepseek-ai/dsh to run the SDK integration test")
+    monkeypatch.setattr(c.runner.playbooks, "schedule", lambda *args: None)
+    prompts, actions = [], []
+    waiting, release = threading.Event(), threading.Event()
+
+    class Site(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            if self.path == "/compose":
+                self.wfile.write("""<title>收件箱</title>写信 已发送
+                  <input placeholder="收件人"><textarea placeholder="正文"></textarea>
+                  <button onclick="document.getElementById('receipt').textContent='邮件发送成功'">发送</button>
+                  <div role="status" id="receipt"></div>""".encode())
+                return
+            self.wfile.write("""<title>练习站</title><button onclick="this.textContent='云端回读792'">展开</button>""".encode())
+
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            prompts.append(req)
+            action = actions.pop(0)
+            if action == "pause":
+                waiting.set()
+                release.wait(10)
+                action = ("save_document", {"filename":"stale.txt", "content":"过期操作"})
+            delta = {"role": "assistant"}
+            if isinstance(action, tuple):
+                name, args = action
+                delta["tool_calls"] = [{"index": 0, "type":"function", "id": f"test_{len(prompts)}",
+                    "function":{"name":name,"arguments":json.dumps(args)}}]
+            else:
+                delta["content"] = action
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for chunk, finish in [(delta,None),({}, "tool_calls" if "tool_calls" in delta else "stop")]:
+                obj = {"id":"chatcmpl-test", "model":req["model"],"created":123,"object":"chat.completion.chunk",
+                       "choices":[{"index":0,"delta":chunk,"finish_reason":finish}]}
+                self.wfile.write(("data: "+json.dumps(obj)+"\n\n").encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    server = ThreadingHTTPServer(("127.0.0.1",0), Site)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_port}"
+    c.db.set_setting("llm_base_url", url + "/dashscope/v1")
+    c.db.set_setting("llm_model", "deepseek-v4.1-flash-1017")
+    tid = "thread-bot-guide"
+
+    def wait(rid, status):
+        for _ in range(600):
+            run = c.db.get_run(rid)
+            if run["status"] == status:
+                return run
+            assert run["status"] != "failed", run["error_msg"]
             time.sleep(.05)
-        assert "DSH · test_weather" in labels and "DSH · Phase: checking" in labels
-        assert c.db.get_run(run_id)["status"] == "running"
-        client.post(f"/api/runs/{run_id}/cancel").raise_for_status()
-        for _ in range(100):
-            if not c.runner.active_run_for_thread(tid):
-                break
-            time.sleep(.05)
-        assert not c.runner.active_run_for_thread(tid)
-        assert c.db.get_run(run_id)["status"] == "cancelled"
-        assert _finish_turn(client, c, tid, "hello")["content"] == "done now"
+        raise AssertionError((run["status"],run["active_tool"],len(prompts)))
+
+    try:
+        with TestClient(app) as client:
+            actions.extend([("browser_navigate",{"url":url}), ("browser_read_page",{}),
+                            ("browser_click",{"element_id":1}), ("browser_read_page",{}),
+                            ("save_document",{"filename":"result.txt","content":"云端回读792"}), "已保存结果。"])
+            rid = client.post(f"/api/threads/{tid}/messages",json={"text":"/dsh 浏览器打开练习站，展开并保存为 txt 文件"}).json()["run_id"]
+            run = wait(rid, "completed")
+            assert run["engine_used"] == "dsh"
+            assert [s["tool"] for s in run["steps"]] == ["dsh_kernel","browser_navigate",
+                "browser_read_page","browser_click","browser_read_page","save_document"]
+            assert "云端回读792" in prompts[4]["messages"][-1]["content"]
+            assert not actions
+            assert c.db.get_setting("agent_engine","native_mcp") == "native_mcp"
+            assert prompts[0]["enable_thinking"] is False
+            names = {t["function"]["name"] for t in prompts[0]["tools"]}
+            assert {"browser_read_page","run_shell","run_python"} <= names
+            assert not names.intersection({"pwsh","bash","read_image","working_directory","plugin_manager","browser_auto_task"})
+            art = c.db.run_message(rid)["meta"]["attachments"][0]
+            assert (tmp_path/"workspace"/art["rel_path"]).read_text(encoding="utf8") == "云端回读792"
+            assert "sk-test" not in json.dumps(prompts)
+            client.put("/api/config", json={"agent_engine":"dsh"}).raise_for_status()
+            actions.append(("run_shell",{"command":"echo NO > artifacts/blocked.txt","purpose":"验证审批"}))
+            rid = client.post(f"/api/threads/{tid}/messages",json={"text":"运行终端命令"}).json()["run_id"]
+            wait(rid, "waiting_approval")
+            assert "已保存结果" in json.dumps(prompts[-1], ensure_ascii=False)
+            client.post(f"/api/runs/{rid}/cancel").raise_for_status()
+            wait(rid, "cancelled")
+            for _ in range(100):
+                if not c.runner.active_run_for_thread(tid):
+                    break
+                time.sleep(.05)
+            assert not c.runner.active_run_for_thread(tid)
+            assert not (tmp_path/"workspace/artifacts/blocked.txt").exists()
+            assert not list(c.dsh_bridge.dsh_home.iterdir())
+            actions.extend(["pause", "按更新要求只回复文字。"])
+            rid = client.post(f"/api/threads/{tid}/messages",json={"text":"准备一份说明"}).json()["run_id"]
+            assert waiting.wait(25)
+            update = client.post(f"/api/threads/{tid}/messages", json={"text":"只回复文字，不要保存"}).json()
+            assert update["run_id"] == rid
+            release.set()
+            run = wait(rid, "completed")
+            assert "只回复文字，不要保存" in json.dumps(prompts[-1], ensure_ascii=False)
+            assert not any(s["tool"] == "save_document" for s in run["steps"])
+            assert not list((tmp_path/"workspace").rglob("stale.txt"))
+            previous = rid
+            actions.extend([("browser_navigate",{"url":url+"/compose"}), ("browser_read_page",{}),
+                            ("browser_type",{"element_id":1,"text":"test@example.invalid"}),
+                            ("browser_press_key",{"key":"Enter"}),
+                            ("browser_type",{"element_id":2,"text":"你好"}),
+                            ("browser_read_page",{}), ("browser_click",{"element_id":3}), "邮件发送成功。"])
+            rid = client.post(f"/api/threads/{tid}/messages",json={"text":"/dsh 在练习邮箱给 test@example.invalid 发送你好"}).json()["run_id"]
+            assert rid != previous
+            run = wait(rid, "completed")
+            assert run["engine_used"]=="dsh" and run["steps"][-1]["receipt_status"]=="confirmed"
+            assert "邮件发送成功" in prompts[-1]["messages"][-1]["content"]
+            assert not actions
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
 
 
 def test_m8_browser_auto_fallback_preserves_tab(tmp_path):
@@ -1885,7 +1983,8 @@ def test_p4_mail_revision_and_local_smtp(tmp_path, monkeypatch):
                 self.wfile.write(b"250 ok\r\n")
 
     def mock_smtp(*a, **kw):
-        smtp = smtplib.SMTP(*server.server_address, timeout=5)
+        # Keep the loopback fixture independent of slow workstation hostname lookups.
+        smtp = smtplib.SMTP(*server.server_address, timeout=5, local_hostname="localhost")
         smtp.login = lambda *args: None
         return smtp
 
@@ -2671,9 +2770,10 @@ def test_smart_tool_pruning_clock_bing_guard_and_reply_preservation(tmp_path):
     assert _is_bing_boilerplate("Microsoft Windows 11 upgrade", spam_rows) is False
     assert _is_bing_boilerplate("天气", [("青岛天气", "https://example.test/weather", "晴")]) is False
 
-    # 4. DSH overlay patch wires up Bailian/OpenAI-compatible llm-pi-ai + agent-default-model
-    patch_txt = c.dsh_bridge.write_overlay_patch("Guide", "全能助手").read_text(encoding="utf-8")
-    assert "llm-pi-ai" in patch_txt and "agent-default-model" in patch_txt and "grokbot-llm" in patch_txt
+    # 4. Explicit SDK provider route without an API key on disk.
+    from app.dsh_bridge import sdk_patch
+    patch_txt = json.dumps(sdk_patch("http://localhost/v1/chat/completions", "demo"))
+    assert "llm-pi-ai" in patch_txt and "grokbot-llm" in patch_txt and "chat/completions" not in patch_txt
 
     # 5. Single TestClient lifespan: duplicate share_file suppression + partial reply preservation
     with TestClient(app) as client:
@@ -3075,7 +3175,10 @@ def test_v5_quality_gate_recovery_limits_and_vision(tmp_path,monkeypatch):
             with pytest.raises(PlannerError,match="核实状态"):
                 await verifier.verify(ctx,"操作页面","提交成功",[],[],evidence)
             verifier.record("browser_read_page",{},{"ok":True},[])
-            await verifier.verify(ctx,"操作页面","提交成功",[],[],evidence)
+            # An empty read after an unidentified click cannot prove submission.
+            with pytest.raises(PlannerError,match="核实状态"):
+                await verifier.verify(ctx,"操作页面","提交成功",[],[],evidence)
+            await verifier.verify(ctx,"操作页面","无法确认提交结果。",[],[],evidence)
         asyncio.run(verify())
     finally:
         c.db.close()
@@ -3149,6 +3252,284 @@ def test_p11_contract_and_mcp_proof(tmp_path):
             c.runner._verify_delivery(question,"已查询",[],[proof],{"version":2})
     finally:
         c.db.close()
+
+
+def test_mail_receipts_ignore_edits_and_old_success():
+    from app.verifier import DeliveryVerifier
+    from app.browser_handoff import detect_blocker
+    from app.planner import PlannerError
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import pytest
+    request = "打开邮箱发邮件给 demo@example.invalid"
+    els = [{"id":1,"label":"写信"}, {"id":2,"label":"发送","x":30,"y":40},
+           {"id":3,"label":"收件人","tag":"input","type":"email","focused":True},
+           {"id":4,"text":"已发送"}]
+    initial = "写信\n收件箱\n已发送\n验证码通知\n登录成功\n上一封邮件已发送"
+    assert not detect_blocker({"text":initial,"elements":els})
+    assert detect_blocker({"text":initial,"elements":[{"tag":"input","label":"验证码"}]})=="captcha"
+    for send in ({"element_id":2},{"selector":"发送"},{"x":30,"y":40}):
+        v = DeliveryVerifier(None)
+        def read(text):
+            page = {"ok":True, "text":text, "elements":els}
+            v.record("browser_read_page",{},page,[])
+            return page.get("receipt_status")
+        read(initial)
+        for name, args in [("browser_click",{"element_id":1}), ("browser_type",{"text":"demo@example.invalid"}),
+                           ("browser_press_key",{"key":"Enter"}), ("browser_type",{"text":"你好"})]:
+            assert not v.prevent(name,args,request)
+            v.record(name,args,{"ok":True},[])
+        assert read(initial) is None and not v.submission
+        assert not v.prevent("browser_click",send,request)
+        v.record("browser_click",send,{"ok":True},[])
+        assert read(initial+"\n12:10")=="unknown"
+        v.record("browser_click",{"element_id":4},{"ok":True},[])
+        assert v.prevent("browser_click",{"selector":"发送"},request)
+        assert v.prevent("email_send",{},request)
+        assert read(initial+"\n邮件发送成功")=="confirmed"
+        assert v.prevent("browser_click",{"element_id":2},request)
+        assert not v.prevent("browser_read_page",{},request)
+
+    v = DeliveryVerifier(Mock())
+    v.record("browser_auto_task",{"goal":"打开邮箱并发送邮件"},{"ok":True},[])
+    assert v.submission["kind"]=="send"
+    assert read("已发送\n登录成功")=="unknown"
+    v._observe("browser_read_page",{},{"text":"已发送\n邮件发送失败，缺少收件人"})
+    assert v.submission["status"]=="failed"
+    assert v.prevent("browser_click",{"selector":"发送"},"只发送一次")
+    with pytest.raises(PlannerError):
+        asyncio.run(v.verify(SimpleNamespace(plan_board=None),request,"已发送。",[],[],{}))
+    v = DeliveryVerifier(Mock())
+    read(initial)
+    with pytest.raises(PlannerError):
+        asyncio.run(v.verify(SimpleNamespace(plan_board=None),request,"邮件已发出。",[],[],{}))
+    v.record("browser_click",{"element_id":2},{"ok":True},[])
+    assert read(initial+"\n无法确认邮件是否发送成功")=="unknown"
+    assert read(initial+"\n邮件已发出")=="confirmed"
+    v = DeliveryVerifier(Mock())
+    read(initial)
+    v.record("browser_click",{"element_id":2},{"ok":True},[])
+    assert read(initial+"\n以下收件人地址格式错误")=="failed"
+    assert "地址" in v.receipt_problem() and v.prevent("browser_click",{"element_id":2},request)
+
+
+def test_mail_followup_during_phone_notification(tmp_path, monkeypatch):
+    import threading
+    app = _make_test_app(tmp_path)
+    c = app.state.container
+    c.db.set_setting("notify_important_only", "false")
+    c.runner.planner = ScriptedPlanner([PlannerDecision(kind="done", content=x) for x in ("第一条","第二条")])
+    waiting, release = threading.Event(), asyncio.Event()
+    async def push(**kwargs):
+        if not waiting.is_set():
+            waiting.set()
+            await asyncio.wait_for(release.wait(), 5)
+    monkeypatch.setattr(c.runner.phone_bridge, "push_notification", push)
+    url = "/api/threads/thread-bot-guide/messages"
+    with TestClient(app) as client:
+        first = client.post(url,json={"text":"你好"}).json()["run_id"]
+        try:
+            assert waiting.wait(5)
+            second = client.post(url,json={"text":"再说一句"}).json()
+            assert second["mode"]=="started" and first!=second["run_id"]
+            assert _await_run(c,second["run_id"])["status"]=="completed"
+        finally:
+            client.portal.call(release.set)
+
+
+def test_mail_leave_overrides_pending_and_history(tmp_path):
+    from app.runner import _leave_page_request
+    for txt in ("退出页面吧","关闭当前标签页","请帮我把这个网页关掉","/dsh 退出当前网页"):
+        assert _leave_page_request(txt)
+    for txt in ("不要关闭当前网页","退出登录","发完再关闭网页","退出账号","关闭所有标签页"):
+        assert not _leave_page_request(txt)
+    app = _make_test_app(tmp_path)
+    c = app.state.container
+    tid = "thread-bot-guide"
+    planner = ScriptedPlanner([_call("run_shell",command="echo NOT_RUN",purpose="模拟等待授权")])
+    c.runner.planner = planner
+    with TestClient(app) as client:
+        c.db.add_message(tid,"bot-guide","user","给 old@example.invalid 发信")
+        c.db.add_message(tid,"bot-guide","bot","之前操作失败",meta={"error":True})
+        rid = client.post(f"/api/threads/{tid}/messages",json={"text":"测试审批"}).json()["run_id"]
+        _await_run(c,rid,"waiting_approval")
+        assert "old@example.invalid" not in str(planner.received_messages)
+        payload = {"text":"退出页面吧","client_message_id":"leave-1"}
+        leave = client.post(f"/api/threads/{tid}/messages",json=payload).json()["run_id"]
+        assert leave!=rid and _await_run(c,rid)["status"]=="cancelled"
+        assert _await_run(c,leave)["status"]=="completed"
+        assert not c.browser.is_running and not c.db.list_pending_approvals(tid)
+        assert len(planner.received_messages)==1
+        assert client.post(f"/api/threads/{tid}/messages",json=payload).json()["run_id"]==leave
+
+
+def test_mail_qq_recipient_is_not_send(tmp_path):
+    from urllib.parse import quote
+    from app.verifier import DeliveryVerifier
+    app = _make_test_app(tmp_path)
+    c = app.state.container
+    html = """<meta charset=utf-8><div tabindex="0" class="mail-compose-receivers">
+      <div class="receiver-editor-wrap"><div class="mail-compose-field-label"><span class="label-text">收件人</span></div>
+      <div class="xmail-cmp-accounts-editor receiver-editor" style="width:440px;height:24px;cursor:text"
+      onclick="if(!this.children.length){this.innerHTML='<input>';this.firstChild.focus()}"></div></div>
+      <button>分别发送</button></div><div contenteditable aria-label="输入正文"></div><button>发送</button>"""
+    with TestClient(app) as client:
+        b = c.browser
+        client.portal.call(b.agent_navigate,"fixture","data:text/html;charset=utf-8,"+quote(html))
+        page = client.portal.call(b.agent_read_page,"fixture")
+        receiver, = [e for e in page["elements"] if e["label"]=="收件人"]
+        assert receiver["type"]=="recipient"
+        v = DeliveryVerifier(None)
+        v.record("browser_read_page",{},page,[])
+        for e in page["elements"]:
+            assert v.intent("browser_click",{"element_id":e["id"]})==("send" if e["label"]=="发送" else "")
+        assert not v.intent("browser_click",{"selector":"收件人 抄送 密送 分别发送"})
+        assert v.intent("browser_click",{"selector":'button:has-text("发送")'})=="send"
+        result = client.portal.call(b.agent_type,"fixture","a@example.invalid","",False,None,None,receiver["id"])
+        assert result["ok"] and client.portal.call(b._js,"document.querySelector('input').value")=="a@example.invalid"
+        client.portal.call(b._js,"""document.querySelector('.receiver-editor').innerHTML='<div class="xmail-cmp-account">昵称</div>'""")
+        page = client.portal.call(b.agent_read_page,"fixture")
+        receiver, = [e for e in page["elements"] if e["type"]=="recipient"]
+        assert "地址未显示" in receiver["value"]
+        assert not client.portal.call(b.agent_type,"fixture","a@example.invalid","",False,None,None,receiver["id"])["ok"]
+        c.runner.planner = ScriptedPlanner([_call("browser_read_page"),
+            PlannerDecision(kind="done",content="这封邮件我没有发出，收件人地址未确认。")])
+        rid = client.post("/api/threads/thread-bot-guide/messages",json={"text":"登入QQ邮箱给 a@example.invalid 发送你好"}).json()["run_id"]
+        run = _await_run(c,rid)
+        assert run["reason_code"]=="mail_incomplete" and run["outcome"]=="partial"
+
+
+def test_mail_view_never_steers_or_executes(tmp_path):
+    from app.runner import _view_computer_request
+    for text in ("我看看电脑","/dsh 让我看看云端电脑","我看一下电脑画面","查看当前电脑"):
+        assert _view_computer_request(text)
+    for text in ("不要打开电脑","打开电脑后发送邮件","我看看电脑里的邮件"):
+        assert not _view_computer_request(text)
+    app = _make_test_app(tmp_path)
+    c = app.state.container
+    tid = "thread-bot-guide"
+    planner = ScriptedPlanner([_call("run_shell",command="echo NOT_RUN",purpose="模拟等待审批")])
+    c.runner.planner = planner
+    with TestClient(app) as client:
+        msg = _finish_turn(client,c,tid,"我看看电脑")
+        assert msg["meta"]["isLiveComputerLink"] and not planner.received_messages
+        assert not c.browser.is_running
+        url = f"/api/threads/{tid}/messages"
+        rid = client.post(url,json={"text":"等待审批"}).json()["run_id"]
+        _await_run(c,rid,"waiting_approval")
+        req = {"text":"/dsh 让我看看电脑","client_message_id":"view"}
+        view = client.post(url,json=req).json()
+        assert view["mode"]=="started" and view["run_id"]!=rid
+        assert client.post(url,json=req).json()["replayed"]
+        assert not c.runner.active_run_for_thread(tid).steers
+        assert c.db.get_run(rid)["status"]=="waiting_approval"
+        assert len(planner.received_messages)==1
+        client.post(f"/api/runs/{rid}/cancel")
+
+
+def test_mail_blank_subject_confirmation(tmp_path):
+    from urllib.parse import quote
+    app = _make_test_app(tmp_path)
+    c = app.state.container
+    tid = "thread-bot-guide"
+    html = """<meta charset=utf-8><input id="recipient" placeholder="收件人" value="@example.invalid">
+      <textarea id="body">你好</textarea>
+      <button onclick="window.starts++;document.querySelector('dialog').showModal()">发送</button>
+      <dialog>您没有填写邮件主题，是否继续发送？
+        <button onclick="window.sent++;this.closest('dialog').close();document.querySelector('output').innerText='邮件发送成功'">确定</button>
+        <button>取消</button></dialog><output role="status"></output>
+      <script>window.starts=window.sent=0</script>"""
+    with TestClient(app) as client:
+        def js(code):
+            return client.portal.call(c.browser._js,code)
+        for changed in (False,True):
+            client.portal.call(c.browser.agent_navigate,"fixture","data:text/html;charset=utf-8,"+quote(html))
+            planner = ScriptedPlanner([
+                _call("browser_type",selector="#recipient",text="a@example.invalid"),
+                _call("browser_type",selector="#recipient",text="a@example.invalid"),
+                _call("browser_read_page"),PlannerDecision(kind="done",content="已核对，主题留空。现在点发送。"),
+                _call("browser_click",selector="发送"),
+                _call("browser_click",selector="发送")])
+            c.runner.planner = planner
+            msg = _finish_turn(client,c,tid,"在练习邮箱发送邮件给 a@example.invalid")
+            assert "确定发送" in msg["content"]
+            assert js("document.querySelector('input').value")=="a@example.invalid"
+            assert js("[starts,sent]")==[1,0]
+            assert _finish_turn(client,c,tid,"我看看电脑")["meta"]["isLiveComputerLink"]
+            if changed:
+                js("document.querySelector('textarea').value='改动'")
+            result = _finish_turn(client,c,tid,"你没点确定")
+            if changed:
+                assert "未点击" in result["content"] and js("[starts,sent]")==[1,0]
+            else:
+                assert "发送成功" in result["content"] and js("[starts,sent]")==[1,1]
+                assert result["meta"]["computerSteps"][-1]["receipt_status"]=="confirmed"
+                assert "未点击" in _finish_turn(client,c,tid,"确定发送")["content"]
+                assert js("[starts,sent]")==[1,1]
+            assert len(planner.received_messages)==5
+
+
+def test_mail_browser_form_delayed_receipt_and_exit(tmp_path):
+    from urllib.parse import quote
+    app = _make_test_app(tmp_path)
+    c = app.state.container
+    tid = "thread-bot-guide"
+    # Entirely local form. No mail connector, network requests or external addresses.
+    html = """<meta charset=utf-8><title>收件箱</title>写信 已发送 验证码通知
+      <input id="recipient" placeholder="收件人"><div contenteditable id="body"> </div>
+      <button id="send" onclick="increment()">发送</button><div role="status" id="notice"></div>
+      <script>window.count=0; function increment(){
+        window.count++;
+        document.getElementById('notice').textContent='发送中';
+        setTimeout(()=>document.getElementById('notice').textContent='邮件发送成功',900)
+      }</script>"""
+    with TestClient(app) as client:
+        client.portal.call(c.browser.agent_navigate,"fixture","data:text/html;charset=utf-8,"+quote(html))
+        c.runner.planner = ScriptedPlanner([
+            _call("browser_read_page"), _call("browser_type",selector="#recipient",text="a@example.invalid"),
+            _call("browser_press_key",key="Enter"), _call("browser_type",selector="#body",text="你好"),
+            _call("browser_read_page"), _call("browser_click",element_id=3),
+            PlannerDecision(kind="done",content="邮件发送成功。")])
+        msg = _finish_turn(client,c,tid,"在练习邮箱给 a@example.invalid 发送你好")
+        run = c.db.get_run(msg["meta"]["run_id"])
+        assert run["steps"][-1]["receipt_status"]=="confirmed"
+        assert sum(a["submit"] for a in run["evidence"]["actions"])==1
+        assert client.portal.call(c.browser._js,"window.count")==1
+        assert "你好" in client.portal.call(c.browser._js,"document.getElementById('body').innerText")
+        client.portal.call(c.browser._js,"document.getElementById('send').onclick=()=>window.count++")
+        c.runner.planner = ScriptedPlanner([
+            _call("browser_read_page"), _call("browser_click",selector="发送"),
+            _call("browser_click",element_id=3), _call("browser_read_page"),
+            PlannerDecision(kind="done", content="已发送。")])
+        rid = client.post(f"/api/threads/{tid}/messages",json={"text":"在练习邮箱发送第二封"}).json()["run_id"]
+        run = _await_run(c,rid)
+        assert run["status"]=="failed" and "已发送" in run["error_msg"]
+        assert "browser_" not in c.db.run_message(rid)["content"]
+        assert client.portal.call(c.browser._js,"window.count")==2
+        assert "未点击" in _finish_turn(client,c,tid,"发送")["content"]
+        assert client.portal.call(c.browser._js,"window.count")==2
+        calls = len(c.runner.planner.received_messages)
+        async def check_tabs():
+            from app.browser_handoff import BrowserStalePlanError
+            import pytest
+            browser = c.browser
+            assert await browser.handoff.claim_human("phone")
+            try:
+                with pytest.raises(BrowserStalePlanError):
+                    await browser.leave_page("fixture")
+            finally:
+                browser.handoff.release_human("phone")
+            if browser._cdp:
+                await browser._js("void window.open('about:blank','_blank')")
+                assert await browser._cdp.adopt_newest_tab_if_opened()
+                assert "已关闭" in await browser.leave_page("fixture")
+                assert len(await browser._cdp.pages())==1
+            assert await browser._js("window.count")==2
+        client.portal.call(check_tabs)
+        msg = _finish_turn(client,c,tid,"退出页面吧")
+        assert len(c.runner.planner.received_messages)==calls
+        assert [s["tool"] for s in msg["meta"]["computerSteps"]]==["browser_leave"]
+        assert client.portal.call(c.browser._js,"location.href")=="about:blank"
 
 
 def test_p11_receipt_and_unfinished_steps(tmp_path):

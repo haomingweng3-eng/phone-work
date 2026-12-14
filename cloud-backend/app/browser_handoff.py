@@ -201,7 +201,9 @@ FIND_ELEMENT_XY_JS = """(rawSelector) => {
             const aria = (el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('placeholder') || '').trim();
             const ariaNorm = norm(aria);
             const exact = (tNorm === needleNorm || ariaNorm === needleNorm);
-            const partial = !exact && ((tNorm && tNorm.length <= 80 && tNorm.includes(needleNorm)) || (ariaNorm && ariaNorm.includes(needleNorm)));
+            // Never pick the "已发送" folder as a fuzzy match for "发送".
+            const partial = !exact && !/^(发送|提交|发布|send|submit)$/i.test(needleNorm) &&
+                ((tNorm && tNorm.length <= 80 && tNorm.includes(needleNorm)) || (ariaNorm && ariaNorm.includes(needleNorm)));
             if (!exact && !partial) continue;
             const area = r.width * r.height;
             const score = (exact ? 0 : 1000000) + area;
@@ -615,9 +617,17 @@ class _NativeCdpSession:
 
 
 def detect_blocker(page: dict) -> str | None:
+    elements = [e for e in page.get("elements", []) if e.get("visible", True)]
     text = " ".join([page.get("title", ""), page.get("text", ""), page.get("challenge", ""),
-                     *(e.get("label", "") for e in page.get("elements", []))]).lower()
-    if re.search(r"captcha|验证码|安全验证|拖动滑块|滑动验证|人机验证|verify you are human", text):
+                     *(e.get("label", "") for e in elements)]).lower()
+    # Mail subjects and message bodies frequently mention verification codes.
+    challenge = text
+    if "收件箱" in text and ("写信" in text or "已发送" in text):
+        challenge = " ".join([page.get("challenge",""), *page.get("notices",[]),
+                              *(e.get("label","") for e in elements if e.get("tag") in ("input","editor","button")),
+                              *re.findall(r"(?:请(?:输入|完成)|需要)(?:安全验证|验证码)", text)]).lower()
+    if (re.search(r"验证码|安全验证", challenge)
+            or re.search(r"captcha|拖动滑块|滑动验证|人机验证|verify you are human", text)):
         return "captcha"
     if re.search(r"扫码登录|二维码登录|扫描二维码|扫码验证|qr[-_ ]?code|scan to log in", text):
         return "qr_code"
@@ -809,6 +819,35 @@ class PersistentCloudBrowser(BrowserActions):
 
     # ---------- Agent-side coordinated actions (respect BrowserHandoffLock) ----------
 
+    async def leave_page(self, run_id: str) -> str:
+        """Leave only this bot's current tab. Do not start Chrome or sign out."""
+        if self.handoff.human_active:
+            raise BrowserStalePlanError("浏览器正在由你接管，页面未关闭。请先结束接管。")
+        async with self.handoff.agent_action(run_id):
+            if not self.is_running:
+                return "当前没有打开的云端网页。"
+            self._observation = None
+            cdp = self._cdp
+            if cdp and len(await cdp.pages()) > 1:
+                target = cdp.target_id
+                await cdp.tabs("close", target)
+                await self._sync_meta()
+                for _ in range(8):
+                    targets = (await cdp.send("Target.getTargets"))["targetInfos"]
+                    if not any(t["targetId"] == target for t in targets):
+                        return "已关闭当前标签页。"
+                    await asyncio.sleep(.1)
+                cdp.allowed_targets.add(target)
+                raise RuntimeError("未能确认标签页已关闭，请检查页面是否有未保存的内容。")
+            if cdp:
+                await cdp.navigate("about:blank")
+            else:
+                await self._page.goto("about:blank", timeout=5000)
+            await self._sync_meta()
+            if await self._js("location.href") != "about:blank":
+                raise RuntimeError("当前页面没有退出，请检查是否有未保存的内容。")
+            return "已退出当前网页，浏览器已回到空白页。"
+
     async def agent_navigate(self, run_id: str, url: str) -> dict[str, Any]:
         target = url.strip()
         if target and not target.startswith(("http://", "https://", "about:", "data:")):
@@ -854,6 +893,7 @@ class PersistentCloudBrowser(BrowserActions):
                 "url": self._last_url,
                 "title": self._last_title,
                 "text": data.get("text", ""),
+                "notices": data.get("notices", []),
                 "elements": data.get("elements", []),
             }
 
@@ -889,34 +929,46 @@ class PersistentCloudBrowser(BrowserActions):
                         return f"第 {i} 步按钮或输入框已变化，已暂停，请重新录制"
         return ""
 
-    async def agent_click(self, run_id: str, selector: str = "", x: int | None = None, y: int | None = None, element_id=None) -> dict[str, Any]:
+    async def agent_click(self, run_id: str, selector: str = "", x: int | None = None, y: int | None = None, element_id=None,
+                          *, expected_dialog=None) -> dict[str, Any]:
         async with self.handoff.agent_action(run_id):
             eng = await self.ensure_started()
+            if expected_dialog is not None:
+                dialog = await self.send_dialog()
+                if not dialog or dialog[0]!=expected_dialog:
+                    return {"ok":False,"error":"发送确认框或邮件内容已变化，未点击。"}
+                _,x,y = dialog
             if element_id is not None:
                 try:
                     e = await self._element(run_id,element_id)
                 except (TypeError,ValueError) as exc:
                     return {"ok":False,"error":str(exc)}
                 x,y,selector = e["x"],e["y"],""
+            activation = ""
             if eng == "playwright":
                 if selector:
                     loc = self._page.locator(selector).first
-                    if await loc.count() > 0:
-                        await loc.click(timeout=8_000)
-                    else:
-                        await self._page.get_by_text(selector, exact=False).first.click(timeout=8_000)
+                    if not await loc.count():
+                        loc = self._page.get_by_text(selector, exact=True).first
+                    box = await loc.bounding_box(timeout=3000)
+                    if box:
+                        activation = await self._activation(box["x"]+box["width"]/2, box["y"]+box["height"]/2)
+                    await loc.click(timeout=8_000)
                 elif x is not None and y is not None:
+                    activation = await self._activation(x,y)
                     await self._page.mouse.click(float(x), float(y))
                 else:
                     return {"ok": False, "error": "需要提供 selector 或坐标 (x, y)"}
             else:
                 if x is not None and y is not None:
+                    activation = await self._activation(x,y)
                     await self._cdp.click_xy(float(x), float(y))  # type: ignore[union-attr]
                 elif selector:
                     sel_json = json.dumps(selector)
                     pos = await self._cdp.eval_json(f"({FIND_ELEMENT_XY_JS})({sel_json})")  # type: ignore[union-attr]
                     if not isinstance(pos, dict):
                         return {"ok": False, "error": f"未找到元素：{selector}（建议先调用 browser_read_page 或 browser_screenshot 用坐标 x/y 点击）"}
+                    activation = await self._activation(pos["x"],pos["y"])
                     await self._cdp.click_xy(float(pos["x"]), float(pos["y"]))  # type: ignore[union-attr]
                 else:
                     return {"ok": False, "error": "需要提供 selector 或坐标 (x, y)"}
@@ -925,7 +977,8 @@ class PersistentCloudBrowser(BrowserActions):
                 if await self._cdp.adopt_newest_tab_if_opened():
                     await asyncio.sleep(0.8)
             await self._sync_meta()
-            return {"ok": True, "url": self._last_url, "title": self._last_title}
+            return {"ok": True, "url": self._last_url, "title": self._last_title,
+                    "activation": "send" if expected_dialog is not None else activation}
 
     async def agent_type(
         self,
@@ -939,25 +992,24 @@ class PersistentCloudBrowser(BrowserActions):
     ) -> dict[str, Any]:
         async with self.handoff.agent_action(run_id):
             eng = await self.ensure_started()
+            activation = "edit"
+            recipient = False
             if element_id is not None:
                 try:
                     e = await self._element(run_id,element_id)
                 except (TypeError,ValueError) as exc:
                     return {"ok":False,"error":str(exc)}
+                recipient = e.get("type")=="recipient"
+                if recipient and e.get("value"):
+                    return {"ok":False,"error":"收件人栏已有标签或输入内容，请核对地址，未追加收件人。"}
                 x,y,selector = e["x"],e["y"],""
             if eng == "playwright":
                 if x is not None and y is not None:
                     await self._page.mouse.click(float(x), float(y))
                     await asyncio.sleep(0.12)
-                    await self._page.keyboard.insert_text(text)
                 elif selector:
                     loc = self._page.locator(selector).first
                     await loc.click(timeout=8_000)
-                    await self._page.keyboard.insert_text(text)
-                else:
-                    await self._page.keyboard.insert_text(text)
-                if submit:
-                    await self._page.keyboard.press("Enter")
             else:
                 if x is not None and y is not None:
                     await self._cdp.click_xy(float(x), float(y))  # type: ignore[union-attr]
@@ -970,12 +1022,28 @@ class PersistentCloudBrowser(BrowserActions):
                     if isinstance(pos, dict):
                         await self._cdp.click_xy(float(pos["x"]), float(pos["y"]))  # type: ignore[union-attr]
                         await asyncio.sleep(0.15)
-                await self._cdp.insert_text(text)  # type: ignore[union-attr]
-                if submit:
-                    await self._cdp.press_key("Enter")  # type: ignore[union-attr]
+            if recipient and not await self._js("""!!document.activeElement?.closest('.xmail-cmp-accounts-editor.receiver-editor') &&
+                    (document.activeElement.matches('input,textarea') || document.activeElement.isContentEditable)"""):
+                return {"ok":False,"error":"收件人编辑框未获得输入焦点，未输入地址，请重新读取当前页面。"}
+            address = await self._prepare_address(text)
+            if address == "conflict":
+                return {"ok":False,"error":"地址栏已有其他内容，未追加地址。请先核对收件人。"}
+            if address == "chip":
+                return {"ok":True,"activation":"edit","next_step":"该收件人已选定，不要再次输入或按回车。请核对地址栏。"}
+            if address != "same":
+                if eng == "playwright":
+                    await self._page.keyboard.insert_text(text)
+                else:
+                    await self._cdp.insert_text(text)
+            if submit:
+                activation = await self._activation()
+                if eng == "playwright":
+                    await self._page.keyboard.press("Enter")
+                else:
+                    await self._cdp.press_key("Enter")
             await asyncio.sleep(0.45 if submit else 0.15)
             await self._sync_meta()
-            return {"ok": True, "url": self._last_url, "title": self._last_title}
+            return {"ok": True, "url": self._last_url, "title": self._last_title, "activation": activation}
 
     async def agent_scroll(self, run_id: str, direction: str = "down", amount: int = 600) -> dict[str, Any]:
         async with self.handoff.agent_action(run_id):

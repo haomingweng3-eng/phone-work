@@ -198,14 +198,14 @@ CLOUD_TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_click",
-            "description": "点击浏览器中的元素（支持 iframe 内外！优先传 browser_read_page 返回的坐标 x/y，或直接传按钮可见文字如 '写信' / '发送'）。",
+            "description": "优先使用最新页面的 element_id 点击，或传精确按钮文字。发送前核对收件人和正文。发出后检查 receipt_status，禁止重复提交。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "element_id":{"type":"integer","description":"当前页面编号"},
                     "selector": {"type": "string", "description": "按钮可见文字（如 '写信'、'发送'）或标准 CSS 选择器"},
-                    "x": {"type": "integer", "description": "推荐：browser_read_page 返回的像素 X 坐标"},
-                    "y": {"type": "integer", "description": "推荐：browser_read_page 返回的像素 Y 坐标"},
+                    "x": {"type": "integer", "description": "没有元素编号时使用的像素 X 坐标"},
+                    "y": {"type": "integer", "description": "没有元素编号时使用的像素 Y 坐标"},
                 },
             },
         },
@@ -479,7 +479,7 @@ BROWSER_ACTIONS = {
          "value":{"type":"string"},"timeout_sec":{"type":"number"}},["mode"]),
     "browser_tabs": ("查看、切换或关闭当前 Bot 的标签页",
         {"action":{"type":"string","enum":["list","switch","close"]},"target_id":{"type":"string"}},["action"]),
-    "browser_extract": ("抽取表格、链接、页面已加载的 JSON 或只读查询 document.querySelector('CSS').textContent",
+    "browser_extract": ("抽取表格、链接、页面已加载的 JSON。eval_readonly 仅支持 document.title、document.body.innerText、document.querySelector('CSS').textContent 等简单表达式。表单字段、编辑器内容用 browser_read_page 的 elements 和 value。",
         {"mode":{"type":"string","enum":["tables","links","json_apis","eval_readonly"]},
          "expression":{"type":"string"}},["mode"]),
 }

@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import contextlib
+import hashlib
 import io
 import json
 import re
@@ -30,14 +31,20 @@ const text=e=>(e.innerText||e.textContent||'').trim();
 const find=s=>typeof s==='object'?roots[s.root]?.root.querySelectorAll('*')[s.index]:all(s)[0];
 """
 READ_PAGE_JS = r"""(maxChars)=>{""" + ROOTS + r"""
-const items=[],texts=[];
+const items=[],texts=[],notices=[];
 for(const [k,{root,x,y}] of roots.entries()){
  if(root.body) texts.push(root.body.innerText);
  else texts.push(...Array.from(root.children,e=>e.innerText||''));
  for(const [index,e] of root.querySelectorAll('*').entries()){
    const tag=e.localName, type=e.type||'', role=e.getAttribute('role')||'';
-   const editable=e.isContentEditable||role==='textbox';
-   const input=['input','textarea'].includes(tag)||editable;
+   if(e.matches('[role=alert],[role=status],[aria-live=polite],[aria-live=assertive]') &&
+      e.getClientRects().length && getComputedStyle(e).visibility!=='hidden' && !e.isContentEditable)
+     notices.push(text(e).slice(0,400));
+   const editable=(e.isContentEditable && !e.parentElement?.isContentEditable)||role==='textbox';
+   // QQ Mail mounts its actual input only after the address editor receives focus.
+   const recipient=e.matches('.receiver-editor-wrap .xmail-cmp-accounts-editor.receiver-editor');
+   const input=['input','textarea'].includes(tag)||editable||recipient;
+   if(!input && e.matches('.mail-compose-receivers,.compose-draft-content-scroll,.receiver-editor-wrap .mail-compose-field-label,.receiver-editor-wrap .mail-compose-field-label *'))continue;
    if(!input && !e.matches('a,button,select,summary,canvas,[onclick],[tabindex],[role=button],[role=tab],[role=menuitem],[role=combobox],[role=radio],[role=option],[role=checkbox],[role=link]') &&
        !(e.matches('div,span,li') && e.children.length<3 && getComputedStyle(e).cursor==='pointer'))continue;
    const r=e.getBoundingClientRect();
@@ -45,18 +52,26 @@ for(const [k,{root,x,y}] of roots.entries()){
    const gx=Math.round(x+r.left+r.width/2),gy=Math.round(y+r.top+r.height/2);
    const visible=gx>=0 && gy>=0 && gx<innerWidth && gy<innerHeight;
    const secret=/password|one-time-code|cc-number|cc-csc/i.test(type+' '+e.autocomplete);
-   const label=(e.getAttribute('aria-label')||e.labels?.[0]?.innerText||e.innerText||e.title||
+   const field=recipient && e.closest('.receiver-editor-wrap').querySelector('.label-text')?.innerText.trim();
+   const label=(field||e.getAttribute('aria-label')||e.labels?.[0]?.innerText||(!input && e.innerText)||e.title||
        e.placeholder||e.name||(['submit','button'].includes(type)?e.value:'')||'').trim().replace(/\s+/g,' ').slice(0,100);
-   items.push({tag:editable?'editor':tag,type:type||role,role,label,visible,
+   const recipients=recipient && Array.from(e.querySelectorAll('.xmail-cmp-account'),chip=>{
+      const address=[chip,...chip.querySelectorAll('[title],[email],[data-email]')].flatMap(n=>
+        [n.title,n.getAttribute('email'),n.getAttribute('data-email'),n.innerText]).find(v=>v&&v.includes('@'));
+      return address||text(chip)+'（仅昵称，地址未显示）';
+   });
+   items.push({tag:editable?'editor':tag,type:recipient?'recipient':type||role,role,label,visible,focused:root.activeElement===e,
     selector:e.id?'#'+CSS.escape(e.id):'',root:k,index,disabled:!!e.disabled||e.getAttribute('aria-disabled')==='true',
-    checked:!!e.checked||e.getAttribute('aria-checked')==='true', value:secret?'***':String(e.value??'').slice(0,160),
+    checked:!!e.checked||e.getAttribute('aria-checked')==='true', value:secret?'***':recipient?
+      [...recipients,e.querySelector('input')?.value].filter(Boolean).join('；').slice(0,320):
+      String(e.value??(editable?e.innerText:'')).slice(0,160),
     x:gx,y:gy,w:Math.round(r.width),h:Math.round(r.height),
     rank:(visible?0:4)+(input?0:tag==='button'||tag==='a'||role==='button'?1:2)});
  }
 }
 const elements=items.sort((a,b)=>a.rank-b.rank).slice(0,160);
 elements.forEach((e,i)=>{e.id=i+1;delete e.rank});
-return {url:location.href,stamp:performance.timeOrigin,title:document.title,
+return {url:location.href,stamp:performance.timeOrigin,title:document.title,notices:notices.filter(Boolean).slice(-8),
  text:texts.join('\n').replace(/\n{3,}/g,'\n\n').slice(0,maxChars),elements,
  challenge:all('img,canvas,iframe').filter(e=>e.offsetWidth>=40 && e.offsetHeight>=32)
  .map(e=>[e.id,e.className,e.alt,e.title].join(' ')).join(' ').slice(0,1500)};
@@ -181,6 +196,99 @@ class BrowserActions:
             return await self._cdp.eval_json(expression)
         return await self._page.evaluate(expression)
 
+    async def send_dialog(self):
+        """Bind a blank-subject warning to this tab and draft. Never persist form contents."""
+        state = await self._js("(()=>{"+ROOTS+r"""
+          const hits=[];
+          for(const {root,x,y} of roots){
+            for(const e of root.querySelectorAll('button,a,input[type=button],[role=button],[onclick],div,span')){
+              if(e.childElementCount || !/^(确定|确认|继续发送|确认发送|仍然发送)$/.test(text(e)||e.value||''))continue;
+              const r=e.getBoundingClientRect(),cx=r.left+r.width/2,cy=r.top+r.height/2;
+              if(!r.width || !r.height || root.elementFromPoint(cx,cy)!==e)continue;
+              const box=e.closest('dialog,[role=dialog],[role=alertdialog],[aria-modal=true],[class*="dialog" i],[class*="modal" i]');
+              let p=e.parentElement;
+              for(let i=0;i<8 && p && p!==root.body;i++,p=p.parentElement){
+                const msg=text(p).replace(/\s/g,'');
+                if(msg.length>240)break;
+                if(!/主题/.test(msg)||!/发送/.test(msg)||!/为空|空白|未填|未写|没[有填写输]|未输|无主题|不填/.test(msg))continue;
+                if(!box && !/取消/.test(msg))continue;
+                if(/删除|付款|密码|验证|授权|格式错误|附件|风险/.test(msg))break;
+                hits.push({x:cx+x,y:cy+y,msg});
+                break;
+              }
+            }
+          }
+          if(hits.length!==1)return null;
+          const fields=all('input[type=text],input:not([type]),input[type=email],textarea,[contenteditable=true],[role=textbox],[email],[data-email]')
+            .filter(e=>e.getClientRects().length && !/password|one-time-code/i.test(e.autocomplete||''))
+            .map(e=>[e.value??text(e),e.getAttribute('email'),e.getAttribute('data-email')]);
+          return {...hits[0],state:[performance.timeOrigin,location.href,fields,document.body.innerText]};
+        })()""")
+        if not state:
+            return None
+        digest = hashlib.sha256(json.dumps(state,ensure_ascii=False).encode()).hexdigest()
+        return (self.surface_id,self.handoff.version,digest), state["x"], state["y"]
+
+    async def _prepare_address(self, address):
+        """Select an unfinished address before insertText, without altering unrelated fields."""
+        if not re.fullmatch(r"[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+",address):
+            return ""
+        return await self._js(r"""(address=>{
+          let e=document.activeElement;
+          for(let i=0;i<10;i++){
+            const inner=(e?.shadowRoot||e?.contentDocument)?.activeElement;
+            if(!inner)break;
+            e=inner;
+          }
+          if(!e?.matches('input:not([type]),input[type=text],input[type=email],[contenteditable=true]'))return '';
+          const label=[e.id,e.name,e.placeholder,e.getAttribute('aria-label'),e.parentElement?.className].join(' ');
+          const receiver=e.closest('.xmail-cmp-accounts-editor.receiver-editor');
+          const recipient=!!receiver||/收件人|抄送|密送|recipient|addrinput|\b(to|cc|bcc)\b/i.test(label);
+          const old=(e.value??e.innerText).trim();
+          if(!recipient && e.type!=='email' && !(old.includes('@') && address.endsWith(old)))return '';
+          const parent=receiver||e.parentElement;
+          if(recipient && parent && parent!==document.body &&
+             [...parent.querySelectorAll('[email],[data-email],[title]')].some(x=>x!==e &&
+               [x.title,x.getAttribute('email'),x.getAttribute('data-email')].includes(address)))return 'chip';
+          if(receiver?.querySelector('.xmail-cmp-account'))return 'conflict';
+          if(!old)return '';
+          if(old===address)return 'same';
+          if(!address.startsWith(old)&&!address.endsWith(old))return 'conflict';
+          if(e.isContentEditable)e.ownerDocument.getSelection().selectAllChildren(e);
+          else e.select();
+          return '';
+        })("""+json.dumps(address)+")")
+
+    async def _activation(self, x=None, y=None):
+        """Identify the actual target just before a click or Enter, without copying field values."""
+        point = [float(x), float(y)] if x is not None and y is not None else None
+        return await self._js(r"""(p=>{
+          let root=document, e;
+          for(let depth=0;depth<10;depth++){
+            e=p?root.elementFromPoint(...p):root.activeElement;
+            if(!e) return '';
+            if(e.shadowRoot){root=e.shadowRoot;continue}
+            if(!e.contentDocument) break;
+            const r=e.getBoundingClientRect();
+            if(p)p=[p[0]-r.left-e.clientLeft,p[1]-r.top-e.clientTop];
+            root=e.contentDocument;
+          }
+          if(!e) return '';
+          if(e.closest('.mail-compose-receivers,.receiver-editor-wrap'))return 'edit';
+          const field=e.isContentEditable||e.matches('textarea,input:not([type=submit],[type=button]),[role=textbox],[role=combobox]');
+          if(field){
+            if(p||e.isContentEditable||e.matches('textarea,[role=combobox],[type=search]')||
+               /收件人|抄送|密送|recipient|address|\b(?:to|cc|bcc)\b|搜索/i.test([e.placeholder,e.name,e.getAttribute('aria-label')].join(' ')))return 'edit';
+            e=e.form?.querySelector('button:not([type]),button[type=submit],input[type=submit]');
+            if(!e)return 'edit';
+          }
+          e=e.closest('button,a,input,[role=button],[onclick]')||e;
+          const label=(e.getAttribute('aria-label')||e.innerText||e.title||e.value||'').trim().replace(/\s/g,'');
+          if(/^(?:立即|确认)?发送(?:邮件|消息)?(?:\(|（|$)|^send(?:mail|message)?$/i.test(label))return 'send';
+          if(/^(?:确认|立即)?(?:提交|登记|报名|下单|支付|付款|发布|删除|购买)|^(?:submit|checkout|purchase)$/i.test(label))return 'submit';
+          return '';
+        })(""" + json.dumps(point) + ")")
+
     async def _observe(self, run_id, max_chars):
         page = await self._js(f"({READ_PAGE_JS})({int(max_chars)})")
         if not isinstance(page,dict):
@@ -196,9 +304,15 @@ class BrowserActions:
         cached = self._observation
         if cached and cached[:2]==(run_id,self.surface_id) and 1 <= int(ident) <= len(cached[3]):
             el = cached[3][int(ident)-1]
-            valid = await self._js("(()=>{"+ROOTS+"const s="+json.dumps(el)+";"+"""
+            valid = await self._js("(()=>{"+ROOTS+"const s="+json.dumps(el)+";"+r"""
                 const e=find(s), o=roots[s.root];
                 if(!e || e.localName!==s.tag && s.tag!=='editor' || s.selector && !e.matches(s.selector)) return false;
+                if(e.disabled || e.getAttribute('aria-disabled')==='true') return false;
+                if(s.tag==='editor' && !e.isContentEditable && e.getAttribute('role')!=='textbox') return false;
+                if(s.label && e.matches('button,a,[role=button]')){
+                    const name=(e.getAttribute('aria-label')||e.innerText||e.title||'').trim().replace(/\s+/g,' ').slice(0,100);
+                    if(name && name!==s.label)return false;
+                }
                 const r=e.getBoundingClientRect();
                 return performance.timeOrigin==="""+json.dumps(cached[2])+""" &&
                   Math.abs(o.x+r.left+r.width/2-s.x)<2 && Math.abs(o.y+r.top+r.height/2-s.y)<2;
@@ -217,6 +331,8 @@ class BrowserActions:
             if name == "browser_press_key":
                 key = str(args["key"])
                 modifiers = args.get("modifiers") or []
+                if key.lower() == "enter" and not modifiers:
+                    details["activation"] = await self._activation()
                 if cdp:
                     await cdp.press_key(key, modifiers)
                 else:
