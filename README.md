@@ -2,7 +2,7 @@
 
 面向软件项目比赛的个人智能工作站。手机端提出任务、查看过程、接管浏览器或审批操作，云端执行检索、计算、网页交互与文件交付。项目内部使用 Grok Bot 作为应用名，属于独立项目。
 
-**当前版本**　Android v3.1.4 · 云端执行内核 V6
+**当前版本**　Android v3.1.6 · 云端执行内核 V6
 
 ## 示例任务
 
@@ -44,7 +44,6 @@ $env:GROKBOT_WORKSPACE_DIR = Join-Path $env:GROKBOT_DATA_DIR 'workspace'
 .\cloud-backend\.venv\Scripts\python.exe -m pytest cloud-backend\tests\test_cloud_e2e.py -q
 ```
 
-- [V6 分析与实施计划](cloud-backend/V6_UNFAMILIAR_TASKS_RESEARCH_AND_PLAN.md)
 - [V6 验收报告与复现方法](cloud-backend/V6_IMPLEMENTATION_AND_ACCEPTANCE.md)
 - [真模型内部评测脚本](cloud-backend/tests/benchmark_v6.py)
 
