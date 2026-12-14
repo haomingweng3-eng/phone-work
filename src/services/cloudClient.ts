@@ -579,11 +579,17 @@ class CloudComputerClient {
   }
 
   async createQuickThread(title: string, botId = 'bot-guide'): Promise<{ thread: Record<string, unknown> }> {
-    return this.request('/api/threads', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title, bot_id: botId }),
-    })
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 5000)
+    try {
+      return await this.request('/api/threads', {
+        method: 'POST', signal: controller.signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title, bot_id: botId }),
+      })
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   async createBot(payload: {

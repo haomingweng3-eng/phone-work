@@ -1,4 +1,5 @@
 import { useVoiceCall } from './services/useVoiceCall'
+import { isLocalChat, useLocalChats } from './services/useLocalChats'
 import { flushSync } from 'react-dom'
 import { InboundSheet } from './components/InboundSheet'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -37,6 +38,31 @@ import type {
   ProjectItem,
   QuickConversation,
 } from './types'
+
+function formatLocalTime() {
+  return new Date().toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+}
+
+function formatPhoneReply(res: Awaited<ReturnType<typeof unifiedBridge.dispatch>>): string {
+  const detail = (res.reason || '').trim()
+  if (res.source === 'native-android' && res.status === 'succeeded') {
+    return detail || '手机已完成操作'
+  }
+  if (res.status === 'cancelled') {
+    return detail || '手机任务已取消'
+  }
+  if (res.status === 'needs_permission') {
+    return detail || '手机操作需要无障碍服务或应用权限，请开启后重试'
+  }
+  if (res.status === 'unknown') {
+    if (!detail) return '未确认手机执行结果，请检查手机当前界面'
+    return /未确认|未能确认/.test(detail) ? detail : `未确认执行结果：${detail}`
+  }
+  if (!detail) return '手机任务未完成，请核对手机状态后重试'
+  return /失败|未完成|未能|需要|已取消|权限|请先|交给你|不替你/.test(detail)
+    ? detail
+    : `手机未完成：${detail}`
+}
 
 function formatTimeShort(tsSec?: number): string {
   const d = tsSec ? new Date(tsSec * 1000) : new Date()
@@ -326,6 +352,7 @@ export function App() {
     useState<Record<string, ChatMessage[]>>(INITIAL_MESSAGES)
   const [conversations, setConversations] =
     useState<QuickConversation[]>([])
+  const { chats: localChats, setChats: setLocalChats, saveError } = useLocalChats()
   const [automations, setAutomations] =
     useState<AutomationRoutine[]>([])
   const [libraryFiles, setLibraryFiles] =
@@ -732,10 +759,11 @@ export function App() {
 
   const activeQuickConv = useMemo(() => {
     if (route.view === 'quick-chat') {
-      return conversations.find((c) => c.id === route.conversationId) || null
+      const list = isLocalChat(route.conversationId) ? localChats : conversations
+      return list.find((c) => c.id === route.conversationId) || null
     }
     return null
-  }, [route, conversations])
+  }, [route, conversations, localChats])
 
   const tid = activeQuickConv?.id || (activeBot ? 'thread-' + activeBot.id : '')
   const focus = route.view === 'quick-chat' || route.view === 'bot-chat' ? route.messageId : undefined
@@ -745,6 +773,7 @@ export function App() {
   const visibleRef = useRef(visibleMessages)
   visibleRef.current = visibleMessages
   const loadPage = useCallback(async (direction: 'before' | 'after' | 'initial', anchor = '') => {
+    if (isLocalChat(tid)) return
     const serial = ++pageSerial.current
     const previous = new Set(visibleRef.current?.map(m => m.id))
     const cursor: Record<string, string> = {}
@@ -778,7 +807,7 @@ export function App() {
 
   useEffect(() => {
     setPage({ before: '', after: '', error: false })
-    if (tid && cloudConnected && summaryOnly) void loadPage('initial')
+    if (tid && !isLocalChat(tid) && cloudConnected && summaryOnly) void loadPage('initial')
     return () => { pageSerial.current++ }
   }, [tid, cloudConnected, summaryOnly, snapshot, loadPage])
 
@@ -815,34 +844,130 @@ export function App() {
   }
 
   const uploads = useRef(new WeakMap<File, { scope: string; id: string }>())
+  const phoneBusyRef = useRef(false)
+  const phoneMsgSeq = useRef(0)
+  const nextPhoneMsgId = useCallback((prefix: 'u' | 'p') => {
+    const seq = Math.max(Date.now(), phoneMsgSeq.current + 1)
+    phoneMsgSeq.current = seq
+    return `${prefix}-${seq}`
+  }, [])
+  const appendPhoneMessage = useCallback((
+    botId: string,
+    threadId: string,
+    message: ChatMessage,
+    titleCandidate?: string,
+  ) => {
+    if (isLocalChat(threadId)) {
+      setLocalChats(prev => {
+        const chat = prev.find(c => c.id === threadId)
+        if (!chat) return prev
+        return [{
+          ...chat,
+          title: chat.messages.length || !titleCandidate ? chat.title : titleCandidate.trim().slice(0, 22),
+          dateLabel: '本机 · ' + formatLocalTime(),
+          messages: [...chat.messages, message],
+        }, ...prev.filter(c => c.id !== threadId)]
+      })
+    } else if (threadId === 'thread-' + botId) {
+      setMessagesByBot((prev) => ({ ...prev, [botId]: [...(prev[botId] || []), message] }))
+    } else {
+      setConversations((prev) => prev.map((c) => c.id === threadId ? { ...c, messages: [...c.messages, message] } : c))
+    }
+  }, [setLocalChats])
   const sendChat = async (
     botId: string, threadId: string, text: string, files: File[] = [],
     targetMode: ChatTargetMode = 'auto', clientMessageId?: string,
   ): Promise<SendResult> => {
     const accepted: SendResult = { ok: true, status: 'accepted' }
-    const phone = shouldRouteToPhone(text, targetMode, files.length > 0, unifiedBridge.isNativeAndroid())
+    const local = isLocalChat(threadId)
+    const localOnly = local || !cloudConnected
+    const native = unifiedBridge.isNativeAndroid()
+    // An app launch such as “打开浏览器” doesn't require a workstation.
+    const localLaunch = /^(?:请|麻烦)?(?:帮我)?(?:打开|启动|进入)(?:一下)?(?:[\u4e00-\u9fff\w]{0,10}(?:浏览器|邮箱|邮件)|word|excel|ppt)(?:app)?[。！!]?$/i.test(text.trim())
+    const cloudRequest = targetMode === 'computer' || files.length > 0 ||
+      EXPLICIT_CLOUD_RE.test(text) || /云端|云电脑|工作站/.test(text) ||
+      (CLOUD_WORK_RE.test(text) && !EXPLICIT_PHONE_RE.test(text) && !localLaunch)
+    if (localOnly && cloudRequest) {
+      return { ok: false, status: 'failed', error: cloudConnected
+        ? '这是本机对话，请新建云端对话处理此任务'
+        : '此任务需要云端电脑，请先连接工作站' }
+    }
+    const phone = localOnly || shouldRouteToPhone(text, targetMode, files.length > 0, native)
     if (phone) {
       if (files.length || !unifiedBridge.isNativeAndroid()) {
         return { ok: false, status: 'failed', error: '手机模式仅支持在安卓端发送文字' }
       }
-      const res = await unifiedBridge.dispatch(text, botId, true, clientMessageId)
-      if (res.status === 'needs_permission' && window.confirm('手机操作需要权限，前往无障碍设置？')) {
-        await unifiedBridge.openAccessibilitySettings()
+      if (phoneBusyRef.current) {
+        return { ok: false, status: 'failed', error: '手机正在执行其他任务，请稍后重试' }
       }
-      if (res.source !== 'native-android' || res.status !== 'succeeded') {
-        return { ok: false, status: res.status === 'unknown' ? 'unknown' : 'failed',
-          error: res.reason || '未收到手机确认，请核对后重试' }
+      const phoneStatus = await unifiedBridge.getStatus().catch(() => null)
+      if (phoneStatus && phoneStatus.accessibilityEnabled === false) {
+        if (window.confirm('手机操作需要权限，前往无障碍设置？')) {
+          await unifiedBridge.openAccessibilitySettings()
+        }
+        return { ok: false, status: 'failed', error: '请先开启 Grok Bot 无障碍服务' }
       }
-      const timestamp = formatTimeShort()
-      const messages: ChatMessage[] = [
-        { id: 'u-' + Date.now(), botId, role: 'user', content: text, timestamp },
-        { id: 'p-' + Date.now(), botId, role: 'bot', content: res.reason || '已交给 mobile-use', timestamp },
-      ]
-      if (threadId === 'thread-' + botId) {
-        setMessagesByBot((prev) => ({ ...prev, [botId]: [...(prev[botId] || []), ...messages] }))
-      } else {
-        setConversations((prev) => prev.map((c) => c.id === threadId ? { ...c, messages: [...c.messages, ...messages] } : c))
+      if (phoneStatus && phoneStatus.isRunningL2 === true) {
+        return { ok: false, status: 'failed', error: '手机正在执行其他任务，请稍后重试' }
       }
+
+      phoneBusyRef.current = true
+      const runId = 'phone-' + (clientMessageId || nextPhoneMsgId('u'))
+      const userMsg: ChatMessage = {
+        id: nextPhoneMsgId('u'),
+        botId,
+        role: 'user',
+        content: text,
+        timestamp: formatTimeShort(),
+      }
+      flushSync(() => {
+        appendPhoneMessage(botId, threadId, userMsg, text)
+        setRuns(prev => ({
+          ...prev,
+          [threadId]: {
+            id: runId,
+            steps: [{ id: 'phone-exec', label: '正在手机上执行…', status: 'running' }],
+            partial: '',
+          },
+        }))
+      })
+
+      let dispatched = false
+      const runPhoneCommand = () => {
+        if (dispatched) return
+        dispatched = true
+        void unifiedBridge.dispatch(text, botId, true, clientMessageId).then(async (res) => {
+          if (res.status === 'needs_permission' && window.confirm('手机操作需要权限，前往无障碍设置？')) {
+            await unifiedBridge.openAccessibilitySettings()
+          }
+          appendPhoneMessage(botId, threadId, {
+            id: nextPhoneMsgId('p'),
+            botId,
+            role: 'bot',
+            content: formatPhoneReply(res),
+            timestamp: formatTimeShort(),
+          })
+        }).catch(() => {
+          appendPhoneMessage(botId, threadId, {
+            id: nextPhoneMsgId('p'),
+            botId,
+            role: 'bot',
+            content: '未确认手机执行结果，请检查手机当前界面',
+            timestamp: formatTimeShort(),
+          })
+        }).finally(() => {
+          phoneBusyRef.current = false
+          setRuns(prev => {
+            if (prev[threadId]?.id !== runId) return prev
+            const next = { ...prev }
+            delete next[threadId]
+            return next
+          })
+        })
+      }
+      // Let WebView commit and paint the cleared input + sent user bubble before Android switches apps.
+      window.requestAnimationFrame(() => window.setTimeout(runPhoneCommand, 0))
+      window.setTimeout(runPhoneCommand, 50)
       return accepted
     }
     if (!cloudClient.isConfigured()) return { ok: false, status: 'failed', error: '请先连接云电脑' }
@@ -886,19 +1011,38 @@ export function App() {
     setRoute({ view: 'quick-chat', conversationId: conv.id })
   }
 
-  const createQuick = async (botId?: string) => {
+  const creatingQuick = useRef(false)
+  const createQuick = async (botId = 'bot-guide') => {
+    const createLocal = () => {
+      const id = 'local-' + crypto.getRandomValues(new Uint32Array(4)).join('-')
+      const chat = { id, botId, title: '本机对话', dateLabel: '本机 · ' + formatLocalTime(), messages: [] }
+      setLocalChats(prev => [chat, ...prev])
+      setRoute({ view: 'quick-chat', conversationId: id })
+    }
+    if (!cloudConnected || localBots.current.has(botId)) return createLocal()
+    if (creatingQuick.current) return
+    creatingQuick.current = true
     try {
       const response = await cloudClient.createQuickThread('新对话', botId)
       if (!response.thread?.id) throw new Error('未创建对话')
       const thread = mapQuickThread(response.thread)
       setConversations((prev) => upsertConversation(prev, thread))
       setRoute({ view: 'quick-chat', conversationId: thread.id })
-    } catch {
-      window.alert('新建对话失败，请检查云端连接')
+    } catch (error) {
+      if (unifiedBridge.isNativeAndroid() && !/^HTTP 4(?!01)/.test(String((error as Error).message))) {
+        createLocal()
+        void hydrateFromCloud()
+      } else window.alert('新建对话失败，请检查云端连接')
+    } finally {
+      creatingQuick.current = false
     }
   }
 
   const deleteQuick = async (id: string) => {
+    if (isLocalChat(id)) {
+      setLocalChats(prev => prev.filter(c => c.id !== id))
+      return
+    }
     try {
       if (id.startsWith('conv-')) await cloudClient.deleteThread(id)
       setConversations((prev) => prev.filter((c) => c.id !== id))
@@ -1103,7 +1247,7 @@ export function App() {
               cloudConnected={cloudConnected}
               onSearchHit={openSearchHit}
               bots={bots}
-              conversations={conversations.filter((c) => !c.projectId)}
+              conversations={[...localChats, ...conversations.filter((c) => !c.projectId)]}
               activeAutomationsCount={summaryOnly ? autoCount : activeAutomationsCount}
               pendingCount={pendingCount}
               onPending={() => refreshAttention(true)}
@@ -1125,6 +1269,7 @@ export function App() {
           {route.view === 'bot-chat' && activeBot && (
             <ChatView
               key={activeBot.id}
+              phoneOnly={!cloudConnected}
               bot={activeBot}
               threadId={'thread-' + activeBot.id}
               messages={messagesByBot[activeBot.id] || []}
@@ -1142,7 +1287,8 @@ export function App() {
               }
               onCancelRun={() => {
                 const rid = live?.id
-                if (rid && cloudConnected) void cloudClient.cancelRun(rid).catch(() => {})
+                if (rid?.startsWith('phone-')) void unifiedBridge.stopPhoneTask()
+                else if (rid && cloudConnected) void cloudClient.cancelRun(rid).catch(() => {})
               }}
               onNewThread={() => void createQuick(activeBot.id)}
               onOpenBotDetails={() => void editBot(activeBot.id)}
@@ -1160,6 +1306,8 @@ export function App() {
           {route.view === 'quick-chat' && activeQuickConv && quickConvAsBot && (
             <ChatView
               key={activeQuickConv.id}
+              phoneOnly={isLocalChat(activeQuickConv.id) || !cloudConnected}
+              localSaveError={isLocalChat(activeQuickConv.id) && saveError}
               bot={quickConvAsBot}
               threadId={activeQuickConv.id}
               messages={activeQuickConv.messages}
@@ -1172,7 +1320,8 @@ export function App() {
               onPage={direction => loadPage(direction, direction === 'initial' ? '' : page[direction])}
               initialDraft={route.draft}
               onCancelRun={() => {
-                if (live && cloudConnected) void cloudClient.cancelRun(live.id).catch(() => {})
+                if (live?.id.startsWith('phone-')) void unifiedBridge.stopPhoneTask()
+                else if (live && cloudConnected) void cloudClient.cancelRun(live.id).catch(() => {})
               }}
               defaultTargetMode="auto"
               onBack={() => setRoute(activeQuickConv.projectId

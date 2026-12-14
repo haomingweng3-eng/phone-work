@@ -222,7 +222,7 @@ class MobileUseBridgePlugin : Plugin() {
             put("hasApiKey", hasAnyKey)
             put("floatOrbVisible", svc?.voice?.buttonOn() == true)
             put("orbEnabled", sl?.settings?.getBoolean("voice_button", true) ?: PhoneWorkPrefs.isOrbEnabled(context))
-            put("isRunningL2", false)
+            put("isRunningL2", phoneBusy.get() || svc?.l0?.busy() == true)
             put("baseUrl", cfg.baseUrl)
             put("model", cfg.model)
             put("l2Engine", PhoneWorkPrefs.loadL2Engine(context))
@@ -415,7 +415,14 @@ class MobileUseBridgePlugin : Plugin() {
                 return
             }
             if (svc == null) {
-                finish("needs_permission", "请先开启 Grok Bot 无障碍服务")
+                call.resolve(JSObject().apply {
+                    put("command_id", id)
+                    put("status", "needs_permission")
+                    put("route", "phone_l2")
+                    put("confidence", decision.confidence)
+                    put("reason", "请先开启 Grok Bot 无障碍服务")
+                    put("targetBotId", decision.targetBotId)
+                })
                 return
             }
             if (!phoneBusy.compareAndSet(false, true)) {
@@ -430,6 +437,8 @@ class MobileUseBridgePlugin : Plugin() {
             phoneWorker.execute {
                 try {
                     progress("running")
+                    fun JSONObject?.safeStr(key: String): String =
+                        if (this == null || isNull(key)) "" else optString(key, "")
                     // Strip explicit device-routing prefix ("在手机上/用手机/帮我在手机上") so L0/L1/L2 match cleanly.
                     val normalizedPhoneText = text
                         .replace(Regex("^(请|帮我|麻烦)?(在手机上|用手机|手机上|手机里|在安卓上|用本机|本机)(帮我)?"), "")
@@ -437,22 +446,23 @@ class MobileUseBridgePlugin : Plugin() {
                         .ifBlank { text }
                     // Run on a dedicated worker. L2 returns its actual outcome in result.end.
                     val reply = svc.l0.say(JSONObject().put("text", normalizedPhoneText).put("wait", true))
-                    val by = reply.optString("by")
+                    val by = reply.safeStr("by")
                     val result = reply.optJSONObject("result")
-                    val detail = reply.optString("message").ifBlank { reply.optString("error") }
-                    val reason = result?.optString("reason").orEmpty() + reply.optJSONObject("outcome")?.optString("reason").orEmpty()
+                    val detail = reply.safeStr("message").ifBlank { reply.safeStr("error") }
+                    val reason = result.safeStr("reason") + reply.optJSONObject("outcome").safeStr("reason")
+                    val modelEnd = result?.takeIf { !it.isNull("end") }?.optString("end")
                     val state = phoneTerminalState(
-                        reply.optBoolean("ok", false), by, reply.optString("status"),
-                        result?.optString("end"), V0Service.instance != null, reason + detail
+                        reply.optBoolean("ok", false), by, reply.safeStr("status"),
+                        modelEnd, V0Service.instance != null, reason + detail
                     )
                     val message = when (state) {
                         "succeeded" -> detail.ifBlank { "手机已完成操作" }
-                        "needs_permission" -> "请检查无障碍服务及应用权限"
-                        "cancelled" -> "手机任务已取消"
-                        "unknown" -> "手机未确认结果，请先检查手机"
+                        "needs_permission" -> detail.ifBlank { "请检查无障碍服务及应用权限" }
+                        "cancelled" -> detail.ifBlank { "手机任务已取消" }
+                        "unknown" -> detail.ifBlank { "手机未确认结果，请先检查手机" }
                         else -> detail.ifBlank { "手机任务执行失败" }
                     }
-                    finish(state, message, by, reply.optString("turn_id"))
+                    finish(state, message, by, reply.safeStr("turn_id"))
                 } catch (_: SecurityException) {
                     finish("needs_permission", "手机权限不足，请检查授权")
                 } catch (_: Exception) {
@@ -527,6 +537,25 @@ class MobileUseBridgePlugin : Plugin() {
     @PluginMethod
     fun resolveSafetyGate(call: PluginCall) {
         call.resolve(JSObject().put("ok", true))
+    }
+
+    @PluginMethod
+    fun localChats(call: PluginCall) {
+        worker.execute {
+            runCatching {
+                val prefs = context.getSharedPreferences("phonework_local_chats", 0)
+                val key = "conversations.v1"
+                val value = call.getString("value")
+                if (value == null) {
+                    val data = PhoneWorkPrefs.readSecret(prefs, key)
+                    check(data.isNotEmpty() || !prefs.contains("enc.$key"))
+                    call.resolve(JSObject().put("value", data))
+                } else {
+                    PhoneWorkPrefs.putSecret(prefs, key, value)
+                    call.resolve(JSObject())
+                }
+            }.onFailure { call.reject("无法读写加密的本机对话") }
+        }
     }
 
     @PluginMethod

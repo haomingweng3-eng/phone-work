@@ -1,5 +1,6 @@
 import { MailCard, ProposalPreview, SecureStoreCard, SecureStoreSheet, TrialCard } from './WorkflowCards'
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import {
   ArrowLeft,
   ArrowUp,
@@ -21,6 +22,7 @@ import {
   Plus,
   QrCode,
   ShieldAlert,
+  Smartphone,
   Sparkles,
   Square,
   SquarePen,
@@ -66,6 +68,8 @@ export type SendResult = { ok: boolean; status: 'accepted' | 'failed' | 'unknown
 
 interface ChatViewProps {
   bot: Bot
+  phoneOnly?: boolean
+  localSaveError?: boolean
   threadId?: string
   messages: ChatMessage[]
   isTyping: boolean
@@ -222,6 +226,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   initialDraft,
   focusMessageId, page, onPage,
   defaultTargetMode = 'auto',
+  phoneOnly = false,
+  localSaveError = false,
   onBack,
   onSendMessage,
   onCancelRun,
@@ -339,8 +345,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
       const result = await onSendMessage(finalText, filesToSend, targetMode, retry.current?.id)
       if (result.ok && result.status === 'accepted') {
         retry.current = null
-        setInput((current) => current.startsWith(snapshot) ? current.slice(snapshot.length) : current)
-        setPendingFiles((current) => current.filter((file) => !pendingFiles.includes(file)))
+        flushSync(() => {
+          setInput((current) => current.startsWith(snapshot) ? current.slice(snapshot.length) : current)
+          setPendingFiles((current) => current.filter((file) => !pendingFiles.includes(file)))
+        })
+        if (phoneOnly) inputRef.current?.blur()
       } else {
         if (result.status === 'failed') retry.current = null
         setSendError(result.error || '发送失败，草稿已保留')
@@ -395,7 +404,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   }
 
   const showLiveBanner =
-    bot.computer.isRunning &&
+    !phoneOnly && bot.computer.isRunning &&
     (messages.length > 0 || bot.computer.needsHumanTakeover)
 
   return (
@@ -517,11 +526,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
         {messages.length === 0 && !isTyping ? (
           <div className="flex h-[58vh] flex-col items-center justify-end pb-4">
             <div className="flex flex-wrap justify-center gap-2 px-1">
-              {[
+              {(phoneOnly ? ['打开计算器', '查一下手机电量', '打开设置'] : [
                 '帮我查下周飞新加坡的机票并做表',
                 '监控我邮箱里的新账单并归档',
                 '打开云端电脑看看当前状态',
-              ].map((prompt) => (
+              ]).map((prompt) => (
                 <button
                   key={prompt}
                   type="button"
@@ -884,7 +893,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       </div>
 
       {/* Bottom '+' Action Sheet (Apple Translucent Sheet) */}
-      {showPlusSheet && (
+      {showPlusSheet && !phoneOnly && (
         <div
           className="animate-fade-in absolute inset-0 z-40 flex items-end bg-black/28 backdrop-blur-[4px]"
           onClick={() => setShowPlusSheet(false)}
@@ -1034,9 +1043,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
         onSubmit={(e) => void handleSubmit(e)}
         className="absolute inset-x-0 bottom-0 z-30 px-3.5 pb-5 pt-1"
       >
-        {/* Single Cloud Computer Pin Toggle + Dictation Hint */}
         <div className="mb-2 flex items-center justify-between px-1">
-          <button
+          {phoneOnly ? (
+            <span className="liquid-glass-chip inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[11.5px] font-semibold text-black/68">
+              <Smartphone size={12} strokeWidth={2.1} />
+              本机操作
+            </span>
+          ) : <button
             type="button"
             role="switch"
             aria-checked={targetMode === 'computer'}
@@ -1053,7 +1066,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
           >
             <Laptop size={12} strokeWidth={2.1} />
             <span>{targetMode === 'computer' ? '云端电脑 · 已固定' : '云端电脑'}</span>
-          </button>
+          </button>}
           {dictationHint && (
             <span className="truncate rounded-full bg-black/78 px-2.5 py-0.5 text-[11px] font-medium text-white">
               {dictationHint}
@@ -1061,6 +1074,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
           )}
         </div>
 
+        {localSaveError && <div role="alert" className="px-3 py-1 text-[13px] text-red-600">本机记录保存异常，请暂时不要退出</div>}
         {sendError && (
           <div role="alert" className="px-3 py-1 text-[13px] text-red-600">
             {sendError}
@@ -1095,7 +1109,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
               triggerHaptic(6)
               setShowPlusSheet(true)
             }}
-            aria-label="更多操作"
+            aria-label="更多操作" disabled={phoneOnly}
             className="apple-press flex h-[40px] w-[40px] shrink-0 items-center justify-center rounded-full bg-black/[0.055] text-black/85"
           >
             <Plus size={21} strokeWidth={1.9} />
@@ -1107,7 +1121,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             type="text"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder={isDictating ? '正在听写…' : `询问 ${bot.name}`}
+            placeholder={isDictating ? '正在听写…' : phoneOnly ? '输入手机操作指令' : `询问 ${bot.name}`}
             className="min-w-0 flex-1 bg-transparent px-1 text-[16px] text-black outline-none placeholder:text-black/42"
           />
 
@@ -1147,7 +1161,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 cancelDictation()
                 onOpenVoiceCall()
               }}
-              aria-label="实时语音通话"
+              aria-label="实时语音通话" disabled={phoneOnly}
               className="apple-press flex h-[40px] w-[40px] shrink-0 items-center justify-center rounded-full text-white"
               style={luminousTintStyle(bot.color)}
             >

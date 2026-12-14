@@ -84,6 +84,7 @@ interface MobileUseBridgeNativePlugin {
   injectSteer(options: { instruction: string }): Promise<{ ok: boolean }>
   resolveSafetyGate(options: { choice: 'allow_once' | 'allow_round' | 'cancel' }): Promise<{ ok: boolean }>
   connection(options: { value?: string }): Promise<{value: string}>
+  localChats(options: { value?: string }): Promise<{value?: string}>
   consumeInbound(): Promise<Inbound>
   showSystemNotification(options: Record<string, unknown>): Promise<{ ok: boolean }>
 }
@@ -223,6 +224,10 @@ export type Inbound = {
 export const unifiedBridge = {
   async connection(value?: string) {
     return (await MobileUseNative.connection({ value })).value
+  },
+
+  async localChats(value?: string) {
+    return (await MobileUseNative.localChats({ value })).value
   },
 
   consumeInbound() {
