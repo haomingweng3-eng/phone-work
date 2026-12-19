@@ -183,6 +183,9 @@ body, #root {
 .scroll-edge-bottom-light, .scroll-edge-bottom-grouped {
   background: linear-gradient(to top, #0e0e10 0%, rgba(14,14,16,0.92) 52%, rgba(14,14,16,0) 100%) !important;
 }
+input::placeholder, textarea::placeholder {
+  color: rgba(252, 252, 252, 0.42) !important;
+}
 
 /* Recessed Apple Input Well with smooth focus ring */
 .apple-input {
