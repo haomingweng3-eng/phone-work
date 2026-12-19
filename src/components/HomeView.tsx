@@ -444,7 +444,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="搜索"
-            className="w-full bg-transparent text-[16px] text-white outline-none placeholder:text-white/40"
+            className="w-full bg-transparent text-[16px] text-black outline-none placeholder:text-black/45"
           />
           {searchQuery && (
             <button
