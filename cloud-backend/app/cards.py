@@ -269,6 +269,115 @@ def weekly_schedule_from_ics(raw: bytes, title: str = "本周日程表", tz_name
         return None
 
 
+_FINANCE_CAT_MAP = {
+    "房租": "RENT_AND_UTILITIES", "住宿": "RENT_AND_UTILITIES", "水电": "RENT_AND_UTILITIES", "rent": "RENT_AND_UTILITIES",
+    "餐饮": "FOOD_AND_DRINK", "美食": "FOOD_AND_DRINK", "吃饭": "FOOD_AND_DRINK", "咖啡": "FOOD_AND_DRINK", "food": "FOOD_AND_DRINK",
+    "购物": "GENERAL_MERCHANDISE", "数码": "GENERAL_MERCHANDISE", "日用": "GENERAL_MERCHANDISE", "shopping": "GENERAL_MERCHANDISE",
+    "娱乐": "ENTERTAINMENT", "电影": "ENTERTAINMENT", "演出": "ENTERTAINMENT", "entertainment": "ENTERTAINMENT",
+    "交通": "TRANSPORTATION", "打车": "TRANSPORTATION", "地铁": "TRANSPORTATION", "通勤": "TRANSPORTATION", "transport": "TRANSPORTATION",
+    "旅行": "TRAVEL", "机票": "TRAVEL", "酒店": "TRAVEL", "景点": "TRAVEL", "门票": "TRAVEL", "travel": "TRAVEL",
+    "医疗": "MEDICAL", "健康": "MEDICAL", "medical": "MEDICAL",
+    "订阅": "GENERAL_SERVICES", "服务": "GENERAL_SERVICES", "services": "GENERAL_SERVICES",
+}
+_FINANCE_CAT_LABEL = {
+    "RENT_AND_UTILITIES": "住宿与水电",
+    "FOOD_AND_DRINK": "餐饮美食",
+    "GENERAL_MERCHANDISE": "购物数码",
+    "ENTERTAINMENT": "休闲娱乐",
+    "TRANSPORTATION": "交通出行",
+    "TRAVEL": "旅行酒店",
+    "MEDICAL": "医疗健康",
+    "GENERAL_SERVICES": "订阅服务",
+    "OTHER": "其他",
+}
+
+
+def spending_card(
+    *,
+    title: str = "消费与预算拆分",
+    date_from: str = "",
+    date_to: str = "",
+    categories: list[dict],
+    currency: str = "CNY",
+    pending_amount: float = 0.0,
+) -> tuple[dict, dict]:
+    """Build mobile SpendingCard envelope + Grok Bot native `finance_spending` richcard payload."""
+    merged: dict[str, int] = {}
+    for item in (categories or [])[:12]:
+        if not isinstance(item, dict):
+            continue
+        raw_cat = str(item.get("category") or item.get("name") or "其他").strip()
+        code = "OTHER"
+        if raw_cat.upper() in _FINANCE_CAT_LABEL:
+            code = raw_cat.upper()
+        else:
+            low = raw_cat.lower()
+            for kw, mapped in _FINANCE_CAT_MAP.items():
+                if kw in low:
+                    code = mapped
+                    break
+        cents = int(item["cents"]) if item.get("cents") is not None else max(0, int(round(float(item.get("amount") or 0) * 100)))
+        if cents > 0:
+            merged[code] = merged.get(code, 0) + cents
+    if not merged:
+        raise ValueError("categories 至少需要一项大于 0 的金额")
+    ordered = sorted(merged.items(), key=lambda kv: -kv[1])
+    total_cents = sum(v for _, v in ordered)
+    today = dt.date.today()
+    d_from = (date_from or today.replace(day=1).isoformat()).strip()[:10]
+    d_to = (date_to or today.isoformat()).strip()[:10]
+    cur = (currency or "CNY").strip().upper()[:6]
+    ref_id = "fin_" + secrets.token_hex(6)
+    mobile_card = {
+        "schema_version": 1,
+        "kind": "spending",
+        "source_refs": [ref_id],
+        "data": {
+            "title": (title or "消费与预算拆分").strip()[:80],
+            "currency": cur,
+            "from": d_from,
+            "to": d_to,
+            "total_amount": round(total_cents / 100.0, 2),
+            "pending_amount": round(max(0.0, float(pending_amount or 0.0)), 2),
+            "items": [
+                {
+                    "category": code,
+                    "label": _FINANCE_CAT_LABEL.get(code, code),
+                    "amount": round(cents / 100.0, 2),
+                    "share": round(cents / total_cents, 4),
+                }
+                for code, cents in ordered
+            ],
+        },
+    }
+    summary = f"{title.strip() or '消费与预算拆分'}（合计 {cur} {total_cents / 100.0:.2f}）"
+    grok_richcard = {
+        "content": summary + "\n- ",
+        "cards": {
+            "start": len(summary) + 1,
+            "items": [{
+                "card": {
+                    "kind": "finance_spending",
+                    "finance": {
+                        "view": "spending",
+                        "currency": cur,
+                        "period": {
+                            "from": d_from,
+                            "to": d_to,
+                            "spentCents": total_cents,
+                            "categories": [{"category": code, "cents": cents} for code, cents in ordered],
+                            "partial": False,
+                        },
+                        "pendingCents": max(0, int(round(float(pending_amount or 0) * 100))),
+                        "filter": {},
+                    },
+                }
+            }],
+        },
+    }
+    return mobile_card, grok_richcard
+
+
 def comparison_cards(title: str, criteria: list[str], options: list[dict]) -> tuple[list[dict], dict]:
     """Validate and build standalone comparison + unit-aware chart cards for compare_options."""
     clean_title = (title or "").strip()[:80]

@@ -797,6 +797,7 @@ class CloudRunManager:
         tool_cards: list[dict[str, Any]] = []
         tool_comparisons: list[dict[str, Any]] = []
         tool_schedules: list[dict[str, Any]] = []
+        tool_richcards: list[dict[str, Any]] = []
         immediately_posted_ids: set[str] = set()
         evidence = {"reflexions":0,"verify_retries":0}
         progress = ProgressTracker()
@@ -1168,6 +1169,7 @@ class CloudRunManager:
                     tool_cards.clear()
                     tool_comparisons.clear()
                     tool_schedules.clear()
+                    tool_richcards.clear()
                     evidence["artifact_ids"] = []
                     verifier.missing_formats.clear()
                     if ctx.plan_board:
@@ -1482,6 +1484,13 @@ class CloudRunManager:
                         travel = travel_card(tool_name,result_obj.get("result"))
                         if travel:
                             tool_cards.append(travel)
+                    if tool_name in ("search_products", "show_spending") and result_obj.get("ok"):
+                        if isinstance(result_obj.get("cards"), list):
+                            tool_cards.extend(result_obj["cards"][:2])
+                            del tool_cards[12:]
+                        if isinstance(result_obj.get("richcard"), dict):
+                            tool_richcards.append(result_obj["richcard"])
+                            del tool_richcards[4:]
                     if tool_name == "show_weekly_schedule" and result_obj.get("ok"):
                         if isinstance(result_obj.get("cards"), list):
                             tool_cards.extend(result_obj["cards"][:2])
@@ -1700,6 +1709,16 @@ class CloudRunManager:
                     msg_meta["comparisons"] = tool_comparisons
                 if tool_schedules:
                     msg_meta["schedules"] = tool_schedules
+                if tool_richcards:
+                    msg_meta["richcards"] = tool_richcards
+                try:
+                    from .proactive_polish import derive_suggested_actions
+                    tools_used = [str(s.get("tool") or "") for s in steps if isinstance(s, dict)]
+                    suggestions = derive_suggested_actions(final_reply, tools_used=tools_used, cards=all_cards)
+                    if suggestions:
+                        msg_meta["suggestedActions"] = suggestions
+                except Exception:
+                    pass
                 bot_msg = self.db.add_message(
                     thread_id=ctx.thread_id,
                     bot_id=ctx.bot_id,

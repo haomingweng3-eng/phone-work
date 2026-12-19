@@ -65,6 +65,18 @@ def project_messages(row):
                 "role": "assistant",
                 "files": [],
             })
+    for idx, rc in enumerate(meta.get("richcards") or []):
+        if isinstance(rc, dict) and rc.get("content") and rc.get("cards"):
+            items.append({
+                "id": f"{row['id']}:rc:{idx}",
+                "kind": "openmuse.richcard",
+                "data": rc,
+                "status": "completed",
+                "text": str(rc.get("content") or ""),
+                "created_at": row["created_at"],
+                "role": "assistant",
+                "files": [],
+            })
     # Project email approvals/drafts into Grok Bot native `openmuse.email_draft` cards
     appr = meta.get("approvalCard")
     if isinstance(appr, dict) and isinstance(appr.get("args"), dict) and appr["args"].get("tool") == "email_send":
