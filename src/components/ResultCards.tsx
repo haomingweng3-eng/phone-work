@@ -4,6 +4,7 @@ import { unifiedBridge } from '../services/bridge'
 import type { AttachmentItem } from '../types'
 import TravelCard from './TravelCard'
 import { CalendarCard, isCalendarData } from './CalendarCard'
+import { ScheduleCard, isScheduleData } from './ScheduleCard'
 
 type Table = {columns:string[], rows:string[][], units:string[], title?:string, standalone?:boolean}
 type Card = {schema_version:number,kind:string,source_refs:string[],data:Record<string,unknown>}
@@ -137,8 +138,12 @@ export default function ResultCards({cards,files=[],quote,library=[]}:{library?:
   const fileIds = new Set(files.map(f=>f.id))
   const standaloneComparisons = list.filter(c=>c.kind==='comparison' && c.source_refs.length===1 && !fileIds.has(c.source_refs[0]))
   const standaloneCalendars = list.filter(c=>c.kind==='calendar' && (!c.source_refs.length || !fileIds.has(c.source_refs[0])))
+  const standaloneSchedules = list.filter(c=>c.kind==='schedule' && (!c.source_refs.length || !fileIds.has(c.source_refs[0])))
   return <>
     {list.filter(c=>c.kind==='travel').map((c,i)=><TravelCard key={'travel-'+i} data={c.data} quote={quote}/>)}
+    {standaloneSchedules.map((c,idx)=>isScheduleData(c.data) ? (
+      <div key={`sch-${idx}`} className="mt-2.5"><ScheduleCard data={c.data} quote={quote}/></div>
+    ) : null)}
     {standaloneComparisons.map(c=>{
       if (!table(c.data)) return null
       const refId = c.source_refs[0]

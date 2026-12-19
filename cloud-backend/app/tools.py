@@ -563,6 +563,20 @@ CLOUD_TOOLS_SCHEMA.extend([
     _function("delegate_to_bot", "委派独立子任务并等待结果，子机器人不可再次委派。",
               {"bot_name_or_id": {"type": "string"}, "task": {"type": "string"},
                "attachment_paths": {"type": "array", "items": {"type": "string"}}}, ["bot_name_or_id", "task"]),
+    _function("show_weekly_schedule",
+              "在对话中直接展示原生交互式周日程表/课表卡片（自动按周一到周日分栏、自动检测时间冲突并标红、统计总时长、支持切换星期与一键引用）。适合任何课表、周计划、复习排期或日程调整需求；不要只吐纯文字或 HTML 文件。",
+              {"title": {"type": "string", "description": "日程表标题，如：本周学习与课程表"},
+               "subtitle": {"type": "string", "description": "可选副标题或变更说明"},
+               "blocks": {"type": "array", "minItems": 1, "maxItems": 60, "items": {
+                   "type": "object", "required": ["day", "start", "end", "title"],
+                   "properties": {
+                       "day": {"type": "string", "description": "周一 / 周二 / 周三 / 周四 / 周五 / 周六 / 周日"},
+                       "start": {"type": "string", "description": "开始时间 HH:MM"},
+                       "end": {"type": "string", "description": "结束时间 HH:MM"},
+                       "title": {"type": "string", "description": "事项或课程名称"},
+                       "category": {"type": "string", "description": "可选分类：课程/科研/会议/学习/休息/出行"},
+                       "note": {"type": "string", "description": "可选地点或备注"}}}}},
+              ["title", "blocks"]),
     _function("compare_options",
               "在对话中展示交互式多维对比决策卡（自动识别同单位数值并支持柱状/折线/表格切换与选中引用）。适合在 2–6 个商品、方案、酒店或行程间做横向对比；不要编造价格或评分，展示后直接给出简明推荐即可。",
               {"title": {"type": "string", "description": "对比卡片标题，如：降噪耳机通勤方案对比"},
@@ -918,6 +932,25 @@ class CloudToolExecutor:
         if name == "plan_update":
             board = save_plan(self._run_dir(run_id), self.db.vault.clean(args))
             return {"ok":True, "board":board}
+        if name == "show_weekly_schedule":
+            from .cards import schedule_card
+            try:
+                card_obj, payload = schedule_card(
+                    str(args.get("title") or ""),
+                    list(args.get("blocks") or []),
+                    str(args.get("subtitle") or ""),
+                )
+            except (ValueError, TypeError) as exc:
+                return {"ok": False, "error": str(exc)}
+            conflicts = payload.get("conflicts") or []
+            conflict_note = f"检测到 {len(conflicts)} 处时间冲突：{'；'.join(conflicts[:4])}。" if conflicts else "未检测到时间冲突。"
+            return {
+                "ok": True,
+                "cards": [card_obj],
+                "schedule": payload,
+                "conflicts": conflicts,
+                "message": f"周日程卡已生成（{len(payload['blocks'])} 项，总计 {payload['total_hours']} 小时）。{conflict_note} 请简洁总结重点，无需重复列出整张表格。",
+            }
         if name == "compare_options":
             from .cards import comparison_cards
             try:

@@ -796,6 +796,7 @@ class CloudRunManager:
         delivered_artifacts: list[dict[str, Any]] = []
         tool_cards: list[dict[str, Any]] = []
         tool_comparisons: list[dict[str, Any]] = []
+        tool_schedules: list[dict[str, Any]] = []
         immediately_posted_ids: set[str] = set()
         evidence = {"reflexions":0,"verify_retries":0}
         progress = ProgressTracker()
@@ -1166,6 +1167,7 @@ class CloudRunManager:
                     delivered_artifacts.clear()
                     tool_cards.clear()
                     tool_comparisons.clear()
+                    tool_schedules.clear()
                     evidence["artifact_ids"] = []
                     verifier.missing_formats.clear()
                     if ctx.plan_board:
@@ -1480,6 +1482,13 @@ class CloudRunManager:
                         travel = travel_card(tool_name,result_obj.get("result"))
                         if travel:
                             tool_cards.append(travel)
+                    if tool_name == "show_weekly_schedule" and result_obj.get("ok"):
+                        if isinstance(result_obj.get("cards"), list):
+                            tool_cards.extend(result_obj["cards"][:2])
+                            del tool_cards[12:]
+                        if isinstance(result_obj.get("schedule"), dict):
+                            tool_schedules.append(result_obj["schedule"])
+                            del tool_schedules[2:]
                     if tool_name == "compare_options" and result_obj.get("ok"):
                         if isinstance(result_obj.get("cards"), list):
                             tool_cards.extend(result_obj["cards"][:4])
@@ -1689,6 +1698,8 @@ class CloudRunManager:
                 }
                 if tool_comparisons:
                     msg_meta["comparisons"] = tool_comparisons
+                if tool_schedules:
+                    msg_meta["schedules"] = tool_schedules
                 bot_msg = self.db.add_message(
                     thread_id=ctx.thread_id,
                     bot_id=ctx.bot_id,

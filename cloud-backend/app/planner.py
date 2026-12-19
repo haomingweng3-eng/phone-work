@@ -258,6 +258,8 @@ _SPECIALIST_GROUPS: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = (
      re.compile(r"excel|xlsx|xlsm|公式|校验|检查表|核对表|\.xls", re.I)),
     (frozenset({"routine_propose"}),
      re.compile(r"定时|每天|每周|每月|每隔|每小时|监控|监听|盯盘|提醒我|自动查|routine|cron|schedule|变化时", re.I)),
+    (frozenset({"show_weekly_schedule"}),
+     re.compile(r"课表|日程表|周日程|周计划|排期|时间表|课程表|timetable|schedule|安排.*周|下周.*安排|本周.*安排", re.I)),
     (frozenset({"compare_options"}),
      re.compile(r"对比|比较|哪个好|怎么选|选哪|横评|推荐几|方案比|比价|compare", re.I)),
     (frozenset({"watch_page"}),
