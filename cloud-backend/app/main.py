@@ -34,6 +34,7 @@ from .desktop_control import DesktopController
 from .dsh_bridge import DshBridge
 from .mcp_hub import McpHub
 from .maintenance import exclusive
+from .pc_bridge import MAX_TRANSFER_BYTES, PcBridgeHub, safe_dest_filename
 from .planner import CloudModelPlanner
 from .runner import CloudRunManager, EventBus, PhoneBridgeHub
 from .scheduler import AutomationScheduler
@@ -62,6 +63,7 @@ class AppContainer:
         self.desktop = DesktopController()
         self.event_bus = EventBus(self.db)
         self.phone_bridge = PhoneBridgeHub(self.db)
+        self.pc_bridge = PcBridgeHub(settings.workspace_dir)
         self.planner = CloudModelPlanner(settings, self.db)
         self.mcp_hub = McpHub(settings.data_dir / "mcp_servers.json", settings.workspace_dir, self.vault, settings.timezone)
         self.browser_use = BrowserUseBridge(self.browser, self.planner)
@@ -79,6 +81,7 @@ class AppContainer:
             mcp_hub=self.mcp_hub,
             browser_use=self.browser_use,
             dsh_bridge=self.dsh_bridge,
+            pc_bridge=self.pc_bridge,
         )
         self.scheduler = AutomationScheduler(self.db, self.runner)
 
@@ -448,6 +451,7 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
         for socket, credential in list(sockets.items()):
             if not valid(credential):
                 container.phone_bridge.unregister(socket)
+                container.pc_bridge.unregister(socket)
                 with contextlib.suppress(RuntimeError, WebSocketDisconnect):
                     await socket.close(code=4401)
 
@@ -500,6 +504,7 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
             "mcp_tools_count": sum(s["tool_count"] for s in enabled_mcp),
             "browser": container.browser.status_summary(),
             "phone_connected": container.phone_bridge.connected_count > 0,
+            "pc_connected": container.pc_bridge.connected_count > 0,
             "workspace": str(cfg.workspace_dir),
         }
 
@@ -1732,6 +1737,85 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
             pass
         finally:
             container.phone_bridge.unregister(websocket)
+
+    # ---------- Reverse Windows PC Local File Bridge (Desktop & Documents) ----------
+
+    @app.get("/api/pc-bridge/status", dependencies=[Depends(check_auth)])
+    async def pc_bridge_status():
+        return container.pc_bridge.status()
+
+    @app.post("/api/pc-bridge/push/{transfer_id}")
+    async def pc_bridge_push(
+        transfer_id: str,
+        file: UploadFile = File(...),
+        current: str = Depends(check_auth),
+    ):
+        caller_binding = binding(current) if container.db.device_for(current) else "legacy:pc"
+        tr = container.pc_bridge.validate_transfer(transfer_id, caller_binding)
+        if not tr:
+            raise HTTPException(404, "无效或已过期的文件传输任务")
+        dest_dir: Path = tr["dest_dir"]
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        fname = safe_dest_filename(file.filename or tr.get("expected_name") or "pc_file")
+        dest = (dest_dir / fname).resolve()
+        if dest_dir.resolve() not in dest.parents:
+            raise HTTPException(400, "非法文件名")
+        total = 0
+        try:
+            with dest.open("wb") as out:
+                while True:
+                    chunk = await file.read(131072)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_TRANSFER_BYTES:
+                        raise HTTPException(413, "文件超过 35MB 大小限制")
+                    out.write(chunk)
+            if total == 0:
+                raise HTTPException(400, "文件为空")
+        except HTTPException as exc:
+            dest.unlink(missing_ok=True)
+            container.pc_bridge.fail_transfer(transfer_id, str(exc.detail))
+            raise
+        except Exception:
+            dest.unlink(missing_ok=True)
+            container.pc_bridge.fail_transfer(transfer_id, "云端接收文件失败")
+            raise HTTPException(500, "云端接收文件失败")
+        container.pc_bridge.complete_transfer(transfer_id, dest, total)
+        return {"ok": True, "name": dest.name, "size_bytes": total}
+
+    @app.websocket("/api/pc-bridge")
+    async def pc_bridge_ws(websocket: WebSocket, token: str | None = Query(default=None)):
+        credential = token or websocket.headers.get("authorization", "").removeprefix("Bearer ")
+        if not valid(credential):
+            await websocket.close(code=4401)
+            return
+        sockets[websocket] = credential
+        await websocket.accept()
+        try:
+            hello = await asyncio.wait_for(websocket.receive_json(), 10)
+            if (not isinstance(hello, dict) or hello.get("type") != "hello"
+                    or hello.get("platform") != "windows"
+                    or not isinstance(hello.get("pc_id"), str) or not (0 < len(hello["pc_id"].strip()) <= 128)):
+                await websocket.close(code=4400)
+                return
+            if not valid(credential):
+                await websocket.close(code=4401)
+                return
+            hello["binding"] = binding(credential) if container.db.device_for(credential) else "legacy:pc"
+            container.pc_bridge.register(websocket, hello)
+            await websocket.send_json({"type": "hello_ack", "ok": True, "roots": ["desktop", "documents"]})
+            while True:
+                msg = await websocket.receive_json()
+                mtype = msg.get("type")
+                if mtype == "ping":
+                    await websocket.send_json({"type": "pong", "ts": msg.get("ts")})
+                elif mtype in ("pc_search_result", "pc_fetch_result"):
+                    container.pc_bridge.resolve_response(websocket, str(msg.get("command_id", "")), msg.get("result"))
+        except (WebSocketDisconnect, TimeoutError, ValueError):
+            pass
+        finally:
+            container.pc_bridge.unregister(websocket)
 
     # Optional same-origin static frontend serving (when dist/ exists)
     if os.getenv("GROKBOT_DESKTOP") == "1":

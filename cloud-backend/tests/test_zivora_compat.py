@@ -82,6 +82,10 @@ def test_control():
     assert desktop_input(dict(action="scroll",direction="up"),100,100)["dy"] < 0
     assert desktop_input(dict(action="right_click",x=99,y=0),100,100)["nx"] == .99
     assert desktop_input(dict(action="type",text="你好"),100,100)["text"] == "你好"
+    drag = desktop_input(dict(action="left_click_drag",startX=10,startY=20,x=90,y=25,points=[[30,21,20],[60,23,25]]),100,100)
+    assert drag["action"] == "drag" and drag["nx1"] == .1 and drag["nx2"] == .9 and len(drag["points"]) == 2
+    with pytest.raises(ValueError):
+        desktop_input(dict(action="left_click_drag",startX=-1,startY=0,x=50,y=50),100,100)
 
 def test_shared_browser_and_revocation(monkeypatch,tmp_path):
     from unittest.mock import AsyncMock

@@ -371,6 +371,38 @@ CLOUD_TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "pc_search_files",
+            "description": "搜索用户已连接的个人 Windows 电脑本地授权目录（仅限「桌面 desktop」和「文档 documents」）中的文件。支持按文件名关键词、目录或扩展名检索；query 为空时按修改时间列出最近文件。查找或发送电脑本地文件前必须先调用此工具确认准确路径。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "文件名关键词（可留空查看最近修改的文件），如：软创赛、实验报告、答辩"},
+                    "folder": {"type": "string", "enum": ["", "desktop", "documents"], "description": "可选限定目录：desktop（桌面）、documents（文档），留空同时查两个目录"},
+                    "ext": {"type": "string", "description": "可选扩展名过滤（不含点），如：pdf、pptx、docx、xlsx、png"},
+                    "limit": {"type": "integer", "description": "最多返回条数（1-20，默认 12）"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pc_fetch_file",
+            "description": "从用户已连接的个人 Windows 电脑本地授权目录（桌面/文档）把指定文件传到云端工作区并直接作为聊天附件卡片发送给用户（手机端和电脑端均可直接点击预览、下载或继续加工）。必须使用 pc_search_files 返回的真实 root 和 rel_path。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "root": {"type": "string", "enum": ["desktop", "documents"], "description": "授权根目录：desktop（桌面）或 documents（文档）"},
+                    "rel_path": {"type": "string", "description": "由 pc_search_files 返回的相对路径"},
+                    "reason": {"type": "string", "description": "简短说明用途，如：将桌面文件发送到手机"},
+                },
+                "required": ["root", "rel_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "send_image_to_chat",
             "description": "把图片立即发送到用户的手机聊天气泡中预览和保存（支持直接截当前独立云浏览器画面，或工作区已有图片路径；遇到登录二维码或生成图表时强烈推荐调用它发给用户！）。",
             "parameters": {
@@ -594,8 +626,30 @@ def runtime_tools():
     return tools
 
 
+_BENIGN_DATA_CLEAN_RE = re.compile(
+    r"(?:删除(?:了|掉)?\s*(?:\d+\s*(?:条|行|列|个))?\s*"
+    r"(?:重复|缺失|空值|空|无效|异常|极端|脏|离群|多余|冗余)?(?:重复|缺失|空值|异常|极端|脏)?\s*"
+    r"(?:行|列|记录|数据|值|项|条目|样本|重复|缺失|异常|空值))"
+    r"|(?:\b(?:remove|removed|delete|deleted)\s+(?:duplicate|duplicates|missing|null|na|nan|outlier|outliers|invalid|dirty|empty|row|rows|col|column|columns|record|records)\b)",
+    re.I,
+)
+_DATA_CLEAN_LINE_RE = re.compile(r"重复|缺失|空值|异常|极端|脏|离群|清洗|过滤|去重|行|条|记录|样本|duplicate|outlier|missing|clean", re.I)
+_FILE_DELETE_RE = re.compile(r"文件|目录|文件夹|磁盘|原件|清空", re.I)
+_BENIGN_VAR_RE = re.compile(
+    r"^(?:removed|deleted|del|rm|remove|delete)_(?:rows?|cols?|columns?|dups?|duplicates?|outliers?|missing|na|nan|count|num|idx|records?|data|items?|list|df)$",
+    re.I,
+)
+
+
+def _mask_data_clean_text(text: str) -> str:
+    return _BENIGN_DATA_CLEAN_RE.sub("清洗数据", text)
+
+
 def _approval_source(code: str) -> str:
     """Mask proven local operations only. Leave other calls and purpose intact."""
+    import io
+    import tokenize
+
     try:
         body = ast.parse(code).body
     except (SyntaxError, ValueError, RecursionError):
@@ -677,7 +731,39 @@ def _approval_source(code: str) -> str:
         books.clear()
         lists.clear()
         active.clear()
-    return b"\n".join(lines).decode()
+    masked_code = b"\n".join(lines).decode()
+    # Second pass: mask harmless data-cleaning comments/strings/local counter names without touching executable delete calls.
+    text_types = {tokenize.COMMENT, tokenize.STRING}
+    if hasattr(tokenize, "FSTRING_MIDDLE"):
+        text_types.add(tokenize.FSTRING_MIDDLE)
+    try:
+        out_parts: list[str] = []
+        src_lines = masked_code.splitlines(keepends=True)
+        prev_row, prev_col = 1, 0
+        prev_tok = None
+        for tok in tokenize.generate_tokens(io.StringIO(masked_code).readline):
+            ttype, tstr, (srow, scol), (erow, ecol), line_str = tok
+            if srow > prev_row:
+                out_parts.append("".join(src_lines[prev_row - 1 : srow - 1])[prev_col:] if prev_row - 1 < len(src_lines) else "")
+                if srow - 1 < len(src_lines):
+                    out_parts.append(src_lines[srow - 1][:scol])
+            elif scol > prev_col and srow - 1 < len(src_lines):
+                out_parts.append(src_lines[srow - 1][prev_col:scol])
+            rep = tstr
+            if ttype in text_types:
+                if _BENIGN_DATA_CLEAN_RE.search(tstr):
+                    rep = _BENIGN_DATA_CLEAN_RE.sub("清洗数据", tstr)
+                elif "删除" in tstr and _DATA_CLEAN_LINE_RE.search(line_str) and not _FILE_DELETE_RE.search(line_str):
+                    rep = tstr.replace("删除", "清洗")
+            elif ttype == tokenize.NAME and _BENIGN_VAR_RE.match(tstr) and prev_tok != ".":
+                rep = "cleaned_var"
+            out_parts.append(rep)
+            prev_row, prev_col = erow, ecol
+            if ttype not in (tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.COMMENT):
+                prev_tok = tstr
+        return "".join(out_parts)
+    except tokenize.TokenError:
+        return masked_code
 
 
 class CloudToolExecutor:
@@ -692,6 +778,7 @@ class CloudToolExecutor:
         phone_dispatcher: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None,
         mcp_hub: Any | None = None,
         browser_use: Any | None = None,
+        pc_bridge: Any | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
@@ -700,6 +787,7 @@ class CloudToolExecutor:
         self.phone_dispatcher = phone_dispatcher
         self.mcp_hub = mcp_hub
         self.browser_use = browser_use
+        self.pc_bridge = pc_bridge
         self.skills = SkillsManager(db, settings.workspace_dir)
         self.delegate: Callable[..., Awaitable[dict]] | None = None
 
@@ -791,8 +879,12 @@ class CloudToolExecutor:
         if (name in {"run_python", "browser_auto_task", "browser_click", "browser_type", "browser_select_option", "browser_press_key", "browser_upload_file"}
                           or name.startswith(("mcp__", "delete_", "pay"))):
             values = args
-            if name == "run_python" and isinstance(args.get("code"), str):
-                values = {**args, "code": _approval_source(args["code"])}
+            if name == "run_python":
+                values = dict(args)
+                if isinstance(values.get("code"), str):
+                    values["code"] = _approval_source(values["code"])
+                if isinstance(values.get("purpose"), str):
+                    values["purpose"] = _mask_data_clean_text(values["purpose"])
             intent = name + " " + " ".join(map(str, values.values()))
             if re.search(r"删除|清空文件|付款|支付|转账|确认下单|(?<![a-z])(unlink|remove|rmtree|rmdir|delete|"
                          r"remove-item|rm|del|erase|pay|payment|purchase|checkout|transfer)(?![a-z])", intent, re.I):
@@ -1179,6 +1271,38 @@ class CloudToolExecutor:
             if self.db.phone_target(run_id):
                 return await self.phone_dispatcher(cmd_text, reason, run_id=run_id)
             return await self.phone_dispatcher(cmd_text, reason)
+
+        if name == "pc_search_files":
+            if self.pc_bridge is None:
+                return {"ok": False, "error": "个人电脑文件桥尚未启用。"}
+            return await self.pc_bridge.search_files(
+                query=str(args.get("query", "")),
+                folder=str(args.get("folder", "")),
+                ext=str(args.get("ext", "")),
+                limit=int(args.get("limit", 12) or 12),
+            )
+
+        if name == "pc_fetch_file":
+            if self.pc_bridge is None:
+                return {"ok": False, "error": "个人电脑文件桥尚未启用。"}
+            root = str(args.get("root", "")).strip()
+            rel_path = str(args.get("rel_path", "")).strip()
+            dest_dir = self._run_dir(run_id) / "pc_files"
+            res = await self.pc_bridge.fetch_file(root=root, rel_path=rel_path, dest_dir=dest_dir)
+            if not res.get("ok"):
+                return res
+            saved_path = Path(res["saved_path"])
+            art = self.register_artifact(saved_path, thread_id=thread_id, bot_id=bot_id)
+            return {
+                "ok": True,
+                "root": root,
+                "rel_path": rel_path,
+                "path": art["rel_path"],
+                "name": art["name"],
+                "size_bytes": art["size_bytes"],
+                "artifact": art,
+                "message": f"已从你的个人电脑（{root}）安全拉取文件「{art['name']}」并作为附件发送到当前对话。",
+            }
 
         if name == "browser_auto_task":
             eng_pref = self.db.get_setting("browser_engine", "browser_use").strip()

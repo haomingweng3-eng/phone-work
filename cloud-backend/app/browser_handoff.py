@@ -573,6 +573,58 @@ class _NativeCdpSession:
     async def move_xy(self, x: float, y: float) -> None:
         await self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
 
+    async def drag_xy(
+        self,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        points: list[tuple[float, float, int]] | None = None,
+    ) -> None:
+        await self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x1, "y": y1})
+        await self.send(
+            "Input.dispatchMouseEvent",
+            {"type": "mousePressed", "x": x1, "y": y1, "button": "left", "buttons": 1, "clickCount": 1},
+        )
+        try:
+            if points:
+                total_ms = 0
+                for px, py, dt_ms in points:
+                    step_ms = min(dt_ms, max(5, 2500 - total_ms))
+                    total_ms += step_ms
+                    await asyncio.sleep(step_ms / 1000.0)
+                    await self.send(
+                        "Input.dispatchMouseEvent",
+                        {"type": "mouseMoved", "x": px, "y": py, "button": "left", "buttons": 1},
+                    )
+                    if total_ms >= 2500:
+                        break
+            else:
+                steps = 16
+                for i in range(1, steps + 1):
+                    t = i / steps
+                    await asyncio.sleep(0.02)
+                    await self.send(
+                        "Input.dispatchMouseEvent",
+                        {
+                            "type": "mouseMoved",
+                            "x": x1 + (x2 - x1) * t,
+                            "y": y1 + (y2 - y1) * t,
+                            "button": "left",
+                            "buttons": 1,
+                        },
+                    )
+            await self.send(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseMoved", "x": x2, "y": y2, "button": "left", "buttons": 1},
+            )
+            await asyncio.sleep(0.03)
+        finally:
+            await self.send(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseReleased", "x": x2, "y": y2, "button": "left", "buttons": 0, "clickCount": 1},
+            )
+
     async def insert_text(self, text: str) -> None:
         await self.send("Input.insertText", {"text": text})
 
@@ -1187,6 +1239,63 @@ class PersistentCloudBrowser(BrowserActions):
             await asyncio.sleep(0.12)
             await self._sync_meta()
             return {"ok": True, "action": action, "x": round(px), "y": round(py), "url": self._last_url, "title": self._last_title}
+
+        if action == "drag":
+            if "nx1" in payload and "ny1" in payload and "nx2" in payload and "ny2" in payload:
+                x1 = max(0.0, min(1.0, float(payload["nx1"]))) * self.VIEWPORT_W
+                y1 = max(0.0, min(1.0, float(payload["ny1"]))) * self.VIEWPORT_H
+                x2 = max(0.0, min(1.0, float(payload["nx2"]))) * self.VIEWPORT_W
+                y2 = max(0.0, min(1.0, float(payload["ny2"]))) * self.VIEWPORT_H
+            else:
+                x1 = float(payload.get("x1", 0))
+                y1 = float(payload.get("y1", 0))
+                x2 = float(payload.get("x2", 0))
+                y2 = float(payload.get("y2", 0))
+            pts: list[tuple[float, float, int]] | None = None
+            raw_pts = payload.get("points")
+            if isinstance(raw_pts, list) and raw_pts:
+                parsed: list[tuple[float, float, int]] = []
+                for item in raw_pts[:80]:
+                    if isinstance(item, (list, tuple)) and len(item) >= 2:
+                        px = max(0.0, min(1.0, float(item[0]))) * self.VIEWPORT_W
+                        py = max(0.0, min(1.0, float(item[1]))) * self.VIEWPORT_H
+                        dt_ms = max(5, min(120, int(item[2]))) if len(item) >= 3 else 18
+                        parsed.append((px, py, dt_ms))
+                if parsed:
+                    pts = parsed
+            if eng == "playwright":
+                await self._page.mouse.move(x1, y1)
+                await self._page.mouse.down(button="left")
+                try:
+                    if pts:
+                        total_ms = 0
+                        for px, py, dt_ms in pts:
+                            step_ms = min(dt_ms, max(5, 2500 - total_ms))
+                            total_ms += step_ms
+                            await asyncio.sleep(step_ms / 1000.0)
+                            await self._page.mouse.move(px, py)
+                            if total_ms >= 2500:
+                                break
+                    else:
+                        await self._page.mouse.move(x2, y2, steps=18)
+                    await self._page.mouse.move(x2, y2)
+                    await asyncio.sleep(0.03)
+                finally:
+                    await self._page.mouse.up(button="left")
+            else:
+                await self._cdp.drag_xy(x1, y1, x2, y2, pts)  # type: ignore[union-attr]
+            await asyncio.sleep(0.20)
+            await self._sync_meta()
+            return {
+                "ok": True,
+                "action": "drag",
+                "x1": round(x1),
+                "y1": round(y1),
+                "x2": round(x2),
+                "y2": round(y2),
+                "url": self._last_url,
+                "title": self._last_title,
+            }
 
         if action == "type":
             text = str(payload.get("text", ""))

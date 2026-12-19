@@ -60,3 +60,25 @@ def test_private_schema(monkeypatch):
     assert "gb.search" not in str(runtime_tools())
     monkeypatch.delenv("GROKBOT_PRIVATE")
     assert "gb.search" in str(runtime_tools())
+
+
+def test_benign_data_cleaning_does_not_trigger_approval():
+    code = (
+        "# 1. 删除重复行、删除缺失值和异常值\n"
+        "removed_rows = 4\n"
+        "note = f'清洗说明：共删除 {removed_rows} 条异常记录'\n"
+        "print('remove outliers done')\n"
+    )
+    assert not CloudToolExecutor.sensitive_intent("run_python", {
+        "code": code,
+        "purpose": "清洗实验数据：删除重复行、缺失值和异常值并绘制对比图",
+    })
+    # Real file deletion or payment must still require approval!
+    assert CloudToolExecutor.sensitive_intent("run_python", {
+        "code": "import os\nos.remove('实验数据.xlsx')\n",
+        "purpose": "清洗实验数据并删除重复行",
+    })
+    assert CloudToolExecutor.sensitive_intent("run_python", {
+        "code": "print('ok')",
+        "purpose": "删除原始文件",
+    })

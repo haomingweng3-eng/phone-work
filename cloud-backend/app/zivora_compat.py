@@ -58,6 +58,27 @@ def desktop_input(msg, width, height):
         if type(x) is int and type(y) is int and 0 <= x < width and 0 <= y < height:
             return {"action": {"left_click":"click", "right_click":"rightclick", "mouse_move":"move"}[action],
                     "nx": x / width, "ny": y / height}
+    if action == "left_click_drag":
+        sx, sy, x, y = msg.get("startX"), msg.get("startY"), msg.get("x"), msg.get("y")
+        if (type(sx) is int and type(sy) is int and type(x) is int and type(y) is int
+                and 0 <= sx < width and 0 <= sy < height and 0 <= x < width and 0 <= y < height):
+            out = {
+                "action": "drag",
+                "nx1": sx / width, "ny1": sy / height,
+                "nx2": x / width, "ny2": y / height,
+            }
+            raw_pts = msg.get("points")
+            if isinstance(raw_pts, list) and raw_pts:
+                pts = []
+                for item in raw_pts[:80]:
+                    if (isinstance(item, list) and 2 <= len(item) <= 3
+                            and type(item[0]) is int and type(item[1]) is int
+                            and 0 <= item[0] < width and 0 <= item[1] < height):
+                        dt = item[2] if len(item) == 3 and isinstance(item[2], (int, float)) else 18
+                        pts.append([item[0] / width, item[1] / height, max(5, min(120, int(dt)))])
+                if pts:
+                    out["points"] = pts
+            return out
     if action == "scroll":
         vectors = {"up":(0,-1),"down":(0,1),"left":(-1,0),"right":(1,0)}
         direction = msg.get("direction")
@@ -185,6 +206,17 @@ def mount(app, c, *, check_auth, binding, submit, upload, download, control, cre
     async def me(s=Depends(auth)):
         return {"user":{"id":db.get_setting("workstation_id"),"name":"个人工作站"},"csrf":s["csrf"],
                 "session_id":s["id"],"capabilities":["chat","browser","library"]}
+
+    @router.post("/pc-bridge/token")
+    async def issue_pc_bridge_token(body: dict | None = None, s=Depends(auth)):
+        name = str((body or {}).get("device_id") or "windows-pc-bridge").strip()[:120] or "windows-pc-bridge"
+        token = secrets.token_urlsafe(32)
+        db.register_device(token, name)
+        return {"ok": True, "token": token, "device_id": name}
+
+    @router.get("/pc-bridge/status")
+    async def desktop_pc_bridge_status(s=Depends(auth)):
+        return c.pc_bridge.status()
 
     @router.post("/auth/logout")
     async def logout(response: Response, s=Depends(auth)):

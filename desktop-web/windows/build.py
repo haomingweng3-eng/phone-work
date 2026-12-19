@@ -63,6 +63,26 @@ def build(src, manifest, sdk):
           title:existing.name, activity:'idle', updated_at:existing.updated_at};
         return {agent:toAgent(thread.id,thread.title,thread,existing),transcript:[]};
       }""")
+            if item == "orca-screen.js":
+                for old, new in [
+                    (b"view.press = { id: event.pointerId, start, x: event.clientX, y: event.clientY };",
+                     b"""view.press = { id: event.pointerId, start, x: event.clientX, y: event.clientY, lastT: performance.now(), points: [] };
+    });
+    canvas.addEventListener('pointermove', event => {
+      const press = view.press;
+      if (press?.id !== event.pointerId || press.points.length >= 75) return;
+      const now = performance.now();
+      if (now - press.lastT < 16) return;
+      const cur = point(view, event, true);
+      if (!cur) return;
+      press.points.push([cur.x, cur.y, Math.max(5, Math.min(120, Math.round(now - press.lastT)))]);
+      press.lastT = now;"""),
+                    (b"if (drag) return;",
+                     b"if (drag) input(view, 'left_click_drag', { startX: press.start.x, startY: press.start.y, ...end, points: press.points });"),
+                ]:
+                    if data.count(old) != 1:
+                        raise ValueError("Unexpected screen viewer version")
+                    data = data.replace(old, new)
             packaged.append(hashlib.sha256(data).hexdigest()+line[64:])
             out = stage / "frontend" / item
             out.parent.mkdir(parents=True,exist_ok=True)

@@ -311,6 +311,7 @@ class CloudRunManager:
         mcp_hub: Any | None = None,
         browser_use: Any | None = None,
         dsh_bridge: Any | None = None,
+        pc_bridge: Any | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
@@ -322,6 +323,7 @@ class CloudRunManager:
         self.mcp_hub = mcp_hub
         self.browser_use = browser_use
         self.dsh_bridge = dsh_bridge
+        self.pc_bridge = pc_bridge
         self.playbooks = Playbooks(db)
         self.tools = CloudToolExecutor(
             settings=settings,
@@ -331,6 +333,7 @@ class CloudRunManager:
             phone_dispatcher=phone_bridge.dispatch_phone_command,
             mcp_hub=mcp_hub,
             browser_use=browser_use,
+            pc_bridge=pc_bridge,
         )
         self.tools.delegate = self._delegate
         self._active_by_thread: dict[str, ActiveRunContext] = {}
@@ -2194,6 +2197,8 @@ class CloudRunManager:
             "list_team_bots": "查看协作机器人",
             "delegate_to_bot": f"委派给 {args.get('bot_name_or_id', '')}：{str(args.get('task', ''))[:52]}",
             "list_workspace": "查看云电脑工作区文件",
+            "pc_search_files": f"搜索个人电脑本地文件：{str(args.get('query') or '最近文件')[:32]}",
+            "pc_fetch_file": f"从个人电脑传输文件：{str(args.get('rel_path', ''))[:40]}",
             "read_document": f"读取文档 {args.get('path', '')}",
             "save_document": f"保存文件 {args.get('filename', '')}",
             "share_file": f"交付文件 {args.get('path', '')}",

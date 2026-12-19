@@ -2,6 +2,8 @@
 
 维护日期 2026-12-19。本文用于定位源码、修改、测试和发布。先执行 Git 检查，若代码比本文更新，以实际版本和用户最新要求为准。
 
+优先阅读 [新对话交接](NEXT_CHAT.md)，其中包含课表与系统时钟、本地文件桥、云浏览器拖拽和审批修复的源码入口。
+
 ## 最初整合的两个 GitHub 仓库
 
 1. [Phone Work · mm2224776586-gif/phone-work](https://github.com/mm2224776586-gif/phone-work) 是本项目的基础仓库。保留手机 UI、工作站、DSH 与 V6 执行逻辑。整合前的 v3.1.7 和 13 个文件的本地改动已保存在本机提交 `81eb516`。
@@ -11,7 +13,7 @@
 
 ## 1. 开始前先确认环境
 
-公开 main 以合并快照发布，包含本机 90a9150 的 v3.1.16 变化。下文短提交号与分支名用于原开发机追溯，公开克隆以 main 的文件为准。连接步骤见 [私网教程](PRIVATE_NETWORK.md)。
+公开 main 以合并快照发布，包含截至本机 11a64dc 的功能变化。下文短提交号与分支名用于原开发机追溯，公开克隆以 main 的文件为准。连接步骤见 [私网教程](PRIVATE_NETWORK.md)。
 
 当前开发机是 Windows，项目根目录 `D:\phone-work`，使用 PowerShell。以下命令均从项目根目录执行，除非另有说明。
 
@@ -168,7 +170,7 @@ finally { Remove-Item Env:PW_DOCK -ErrorAction SilentlyContinue }
 
 仅在任务包含云端发布时使用。普通源码修改先在本地完成。当前使用 Tailscale 私网，经 HTTPS 接入，由 Caddy 和 grokbot.service 提供服务。不要为排障直接开放公网或关闭鉴权。
 
-- 本机部署 SSH 别名为 `phonework-deploy`，权限有限。先确认连通性和 `/opt/phonework/current` 实际指向。记录中的当前发布为 `releases/v3114b`，不要凭本文覆盖更新的目录。
+- 本机部署 SSH 别名为 `phonework-deploy`，权限有限。先确认连通性和 `/opt/phonework/current` 实际指向。记录中的当前发布为 `releases/v3117b`（前版 `releases/v3117pc`、`releases/v3116drag`、`releases/v3114b` 已保留），不要凭本文覆盖更新的目录。
 - 新建独立版本目录，保留上一版和部署专用配置。对照 [服务单元](cloud-backend/deploy/grokbot.service) 和 [Caddy 配置](cloud-backend/deploy/Caddyfile)，核实实际机器配置。不要编辑运行中的正式数据库。
 - 切换前检查活动任务，使用隔离数据运行相关测试。为新版本设置独立的 `cloud-backend/snapshot-before-start` 标记。服务启动时在数据库初始化前执行 release_snapshot。不要照搬上版标记或跳过备份失败。
 - 快照位于 `/var/lib/grokbot/backups/<标记>`。核对 verified.json 和鉴权健康接口 `snapshot_verified`。备份含敏感数据，属于同机升级前快照，不能替代异地备份。

@@ -127,7 +127,20 @@ patch("orca-adapter.js",[
 patch("orca-screen.js", [
     ("{ type: 'input', action, ...payload }","{ type: 'input', action, frame_id:view.meta?.frame_id, ...payload }"),
     ("if (packet.type === 'error' && mode === 'control') {","if (packet.type === 'error' && mode === 'control') { if(packet.message) { view.feedback.textContent=packet.message; view.resume.disabled=false; return; }"),
-    ("if (drag) input(view, 'left_click_drag', { startX: press.start.x, startY: press.start.y, ...end });","if (drag) return;"),
+    ("view.press = { id: event.pointerId, start, x: event.clientX, y: event.clientY };",
+     """view.press = { id: event.pointerId, start, x: event.clientX, y: event.clientY, lastT: performance.now(), points: [] };
+    });
+    canvas.addEventListener('pointermove', event => {
+      const press = view.press;
+      if (press?.id !== event.pointerId || press.points.length >= 75) return;
+      const now = performance.now();
+      if (now - press.lastT < 16) return;
+      const cur = point(view, event, true);
+      if (!cur) return;
+      press.points.push([cur.x, cur.y, Math.max(5, Math.min(120, Math.round(now - press.lastT)))]);
+      press.lastT = now;"""),
+    ("if (drag) input(view, 'left_click_drag', { startX: press.start.x, startY: press.start.y, ...end });",
+     "if (drag) input(view, 'left_click_drag', { startX: press.start.x, startY: press.start.y, ...end, points: press.points });"),
 ])
 patch("zivora.js",[
     ("const saved=read(prefix+botId);","const saved=phonework.bots.get(botId)?.appearance;"),

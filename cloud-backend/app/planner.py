@@ -180,6 +180,7 @@ SYSTEM_TEMPLATE = """你是运行在用户专属云电脑上的专业个人助�
 2. **工具选路优先级（先直连数据源，绝不盲点网页空转！）**：
    - **第一优先 — 尊重设备归属 & 专业直连数据源（绝不越权替代、绝不盲点网页空转！）**：
      * **用户明确要求「在手机上 / 用手机 / 手机打开某 App」**：必须尊重设备指定，优先调用 `phone_bridge(command_text=..., reason=...)` 下发给用户的 Android 手机端执行，绝不擅自改用云端 MCP 或云电脑浏览器替代！
+     * **用户要查找或获取自己家里/宿舍个人 Windows 电脑本地的文件（如「把我电脑桌面/文档里的 XX 发我 / 发到手机 / 传过来处理」）**：先调用 `pc_search_files` 检索已授权的个人电脑「桌面(desktop)」和「文档(documents)」目录；唯一命中后立即调用 `pc_fetch_file(root, rel_path)` 将真实文件传到当前对话作为附件卡片交付（多个候选时先列出文件名、所在目录和修改时间让用户确认）。严禁编造电脑上不存在的文件。
      * 查国内高铁/火车票（未指定在手机上打开 App 时）：首选 `mcp__12306__query_train_tickets`；
      * 查天气：首选 `mcp__weather__get_weather`；
      * 查汇率换算、A股/港股/美股实时行情、加密货币价格：首选 `mcp__finance__*`；
@@ -267,6 +268,8 @@ _SPECIALIST_GROUPS: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = (
      re.compile(r"协作|委派|交给|团队|其他机器人|bot|delegate", re.I)),
     (frozenset({"phone_bridge"}),
      re.compile(r"手机|闹钟|日历|微信|app|本机|响铃|发短信|打电话|提醒|日程", re.I)),
+    (frozenset({"pc_search_files", "pc_fetch_file"}),
+     re.compile(r"电脑|桌面|文档|本地文件|发我|传我|发给我|传给我|发到手机|发给手机|传到手机|找文件|拉取|拉过来|desktop|documents|ppt|pptx|pdf|docx?|xlsx?", re.I)),
     (frozenset({"memory_save", "memory_forget"}),
      re.compile(r"记住|偏好|以后都|默认|忘掉|忘记|习惯|memory|常住|喜欢", re.I)),
     (frozenset({"run_shell"}),
