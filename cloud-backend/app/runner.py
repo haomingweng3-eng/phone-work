@@ -2263,6 +2263,13 @@ class CloudRunManager:
             "routine_propose": "准备自动化提案",
             "email_send": f"准备发送邮件给 {args.get('to', '')}",
             "phone_bridge": f"联动手机执行：{str(args.get('command_text', ''))[:24]}",
+            "show_weekly_schedule": f"整理周日程并检查冲突：{str(args.get('title') or '本周日程')[:18]}",
+            "search_products": f"实查在售商品与价格：{str(args.get('query') or '')[:18]}",
+            "show_spending": f"生成消费与预算拆分：{str(args.get('title') or '开销明细')[:18]}",
+            "upsert_persistent_page": f"更新活页面：{str(args.get('title') or '进度页')[:18]}",
+            "list_persistent_pages": "查看已保存的活页面",
+            "watch_page": f"巡检网页变化：{str(args.get('url') or '')[:26]}",
+            "compare_options": f"生成对比卡：{str(args.get('title') or '方案对比')[:18]}",
         }
         if self.mcp_hub is not None and self.mcp_hub.is_mcp_tool(tool_name):
             return self.mcp_hub.describe_tool(tool_name)
