@@ -58,6 +58,22 @@ import java.util.concurrent.Executors
  */
 @CapacitorPlugin(name = "MobileUseBridge")
 class MobileUseBridgePlugin : Plugin() {
+    @PluginMethod
+    fun openHotel(call: PluginCall) {
+        val url = call.getString("url").orEmpty()
+        if (!HotelActivity.allowed(url, true)) {
+            call.reject("Invalid hotel URL")
+            return
+        }
+        activity.runOnUiThread {
+            runCatching {
+                activity.startActivity(Intent(activity, HotelActivity::class.java)
+                    .putExtra("url", url)
+                    .putExtra("summary", call.getString("summary").orEmpty().take(200)))
+            }.onSuccess { call.resolve() }.onFailure { call.reject("Cannot open hotel") }
+        }
+    }
+
     private val worker = Executors.newSingleThreadExecutor()
     private val phoneWorker = Executors.newSingleThreadExecutor()
     private val phoneBusy = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -391,13 +407,20 @@ class MobileUseBridgePlugin : Plugin() {
 
         if (forcePhone || decision.route != ExecutionRoute.CLOUD_VM) {
             val id = call.getString("command_id")?.takeIf { it.isNotBlank() } ?: java.util.UUID.randomUUID().toString()
-            fun progress(state: String) {
+            fun progress(state: String, detail: String = "") {
                 notifyListeners("phoneProgress", JSObject().apply {
                     put("command_id", id)
                     put("status", state)
+                    if (detail.isNotEmpty()) put("detail", detail)
                 })
             }
-            fun finish(state: String, message: String, by: String = "", turnId: String = "") {
+            fun finish(
+                state: String,
+                message: String,
+                by: String = "",
+                turnId: String = "",
+                steps: List<Pair<String, String>> = emptyList(),
+            ) {
                 val result = JSObject().apply {
                     put("command_id", id)
                     put("status", state)
@@ -406,6 +429,19 @@ class MobileUseBridgePlugin : Plugin() {
                     put("confidence", decision.confidence)
                     put("reason", message)
                     put("targetBotId", decision.targetBotId)
+                    if (steps.isNotEmpty()) {
+                        val arr = JSArray()
+                        steps.forEachIndexed { idx, (label, detail) ->
+                            arr.put(
+                                JSObject()
+                                    .put("id", "ph-step-${idx + 1}")
+                                    .put("label", label)
+                                    .put("detail", detail)
+                                    .put("status", "done"),
+                            )
+                        }
+                        put("steps", arr)
+                    }
                 }
                 synchronized(receipts) { receipts[id] = result }
                 call.resolve(result)
@@ -444,6 +480,16 @@ class MobileUseBridgePlugin : Plugin() {
                         .replace(Regex("^(请|帮我|麻烦)?(在手机上|用手机|手机上|手机里|在安卓上|用本机|本机)(帮我)?"), "")
                         .trim()
                         .ifBlank { text }
+                    // Live deterministic i山大 timetable read + real built-in Clock alarm creation + auto-return.
+                    val liveCourse = com.phonework.grokbot.phone.CourseScheduleStore.executeLiveCourseTask(
+                        svc,
+                        normalizedPhoneText,
+                        onStep = { stepText -> progress("running", stepText) },
+                    )
+                    if (liveCourse != null) {
+                        finish("succeeded", liveCourse.message, "l0", "live-course-${System.currentTimeMillis()}", liveCourse.steps)
+                        return@execute
+                    }
                     // Run on a dedicated worker. L2 returns its actual outcome in result.end.
                     val reply = svc.l0.say(JSONObject().put("text", normalizedPhoneText).put("wait", true))
                     val by = reply.safeStr("by")
@@ -555,6 +601,85 @@ class MobileUseBridgePlugin : Plugin() {
                     call.resolve(JSObject())
                 }
             }.onFailure { call.reject("无法读写加密的本机对话") }
+        }
+    }
+
+    @PluginMethod
+    fun syncStationModel(call: PluginCall) {
+        // Never expose the stored key to WebView scripts or follow redirects.
+        val station = runCatching { JSONObject(PhoneWorkPrefs.connection(context)) }.getOrNull()
+        val token = station?.optString("token").orEmpty()
+        val cfg = PhoneWorkPrefs.loadL2Config(context)
+        val base = cfg.baseUrl.trimEnd('/')
+        val host = station?.optString("host").orEmpty()
+        val endpoint = runCatching { java.net.URI(host) }.getOrNull()
+        if (endpoint == null || endpoint.scheme != "https" || endpoint.host.isNullOrBlank() ||
+            endpoint.userInfo != null || endpoint.rawAuthority != host.removePrefix("https://") || token.isBlank() || cfg.apiKey.isBlank() ||
+            base !in setOf("https://api.deepseek.com", "https://api.deepseek.com/v1",
+                "https://dashscope.aliyuncs.com/compatible-mode/v1", "https://api.openai.com/v1")) {
+            call.reject("请检查已保存的模型密钥、服务地址和工作站")
+            return
+        }
+        activity.runOnUiThread {
+            android.app.AlertDialog.Builder(activity)
+                .setTitle("同步已保存的模型？")
+                .setMessage("将 " + cfg.model + " 的配置和密钥发送并保存到 " + host + "，供该工作站调用。")
+                .setNegativeButton("取消") { _, _ -> call.resolve(JSObject().put("ok", false)) }
+                .setOnCancelListener { call.resolve(JSObject().put("ok", false)) }
+                .setPositiveButton("确认同步") { _, _ ->
+                    phoneWorker.execute {
+                        try {
+                            val paired = JSONObject(PhoneWorkPrefs.connection(context))
+                            check(paired.optString("token") == token && paired.optString("host") == host)
+                            val conn = URL(host + "/api/config").openConnection() as javax.net.ssl.HttpsURLConnection
+                            try {
+                                conn.instanceFollowRedirects = false
+                                conn.connectTimeout = 10000
+                                conn.readTimeout = 15000
+                                conn.requestMethod = "PUT"
+                                conn.setRequestProperty("Authorization", "Bearer " + token)
+                                conn.setRequestProperty("Content-Type", "application/json")
+                                conn.doOutput = true
+                                val data = JSONObject().put("base_url", base).put("model", cfg.model).put("api_key", cfg.apiKey)
+                                conn.outputStream.use { it.write(data.toString().toByteArray()) }
+                                check(conn.responseCode == 200)
+                                val result = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                                check(result.optBoolean("has_api_key") && result.optString("model") == cfg.model)
+                                call.resolve(JSObject().put("ok", true))
+                            } finally { conn.disconnect() }
+                        } catch (_: Exception) { call.reject("同步未确认，请刷新工作站配置") }
+                    }
+                }.show()
+        }
+    }
+
+    @PluginMethod
+    fun importantMessages(call: PluginCall) {
+        val op = call.getString("op", "get") ?: "get"
+        worker.execute {
+            runCatching {
+                when (op) {
+                    "open_access" -> {
+                        val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        context.startActivity(intent)
+                        call.resolve(ImportantMessages.config(context))
+                    }
+                    "set" -> {
+                        val raw = call.getArray("selected")
+                        val selected = linkedSetOf<String>()
+                        if (raw != null) {
+                            for (i in 0 until raw.length()) {
+                                raw.optString(i)?.takeIf { it.isNotBlank() }?.let { selected.add(it) }
+                            }
+                        }
+                        val terms = call.getString("terms", ImportantMessages.DEFAULT_TERMS)
+                            ?: ImportantMessages.DEFAULT_TERMS
+                        call.resolve(ImportantMessages.save(context, selected, terms))
+                    }
+                    else -> call.resolve(ImportantMessages.config(context))
+                }
+            }.onFailure { call.reject("无法读取或更新重要消息规则") }
         }
     }
 

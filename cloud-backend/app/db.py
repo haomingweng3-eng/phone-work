@@ -285,6 +285,10 @@ SEARCH_SOURCES = {
 }
 
 
+class ProtocolConflict(ValueError):
+    """An existing request or revision cannot be safely reused."""
+
+
 class ApprovalConflict(ValueError):
     pass
 
@@ -297,6 +301,9 @@ class Database:
     def __init__(self, db_path: Path):
         self.db_path = db_path
         self._lock = threading.RLock()
+        # Local, reversible list of reviewed duplicates. Never delete or merge their data.
+        reviewed = Path(__file__).resolve().parent.parent / "duplicate-bots.json"
+        self.duplicate_bots = json.loads(reviewed.read_text("utf8")) if reviewed.exists() else {}
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -305,6 +312,8 @@ class Database:
             self._migrate_schema()
             self.vault = Vault(self)
             self._seed_defaults()
+            if not self.get_setting("workstation_id"):
+                self.set_setting("workstation_id", secrets.token_hex(16))
 
     def experience(self,bot_id,shape):
         with self._lock:
@@ -400,6 +409,8 @@ class Database:
                 "auto_review": "INTEGER NOT NULL DEFAULT 1",
                 "model_override": "TEXT NOT NULL DEFAULT ''",
                 "default_project_id": "TEXT DEFAULT NULL",
+                "appearance_json": "TEXT",
+                "appearance_revision": "INTEGER NOT NULL DEFAULT 0",
                 "connected_apps_json": "TEXT NOT NULL DEFAULT '[]'",
             },
         }
@@ -432,6 +443,10 @@ class Database:
         CREATE INDEX IF NOT EXISTS idx_message_page ON messages(thread_id,created_at,id);
         CREATE INDEX IF NOT EXISTS idx_parent_runs ON runs(parent_run_id);
         CREATE INDEX IF NOT EXISTS idx_thread_runs ON runs(thread_id,started_at);
+        CREATE TABLE IF NOT EXISTS desktop_sessions (
+            digest TEXT PRIMARY KEY, owner TEXT NOT NULL, session_id TEXT UNIQUE NOT NULL,
+            created REAL NOT NULL, expires REAL NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS device_tokens (
             digest TEXT PRIMARY KEY, device_id TEXT NOT NULL, created_at REAL NOT NULL
         );
@@ -439,6 +454,17 @@ class Database:
             thread_id TEXT NOT NULL, client_message_id TEXT NOT NULL,
             message_id TEXT NOT NULL, run_id TEXT NOT NULL, mode TEXT NOT NULL,
             PRIMARY KEY (thread_id, client_message_id)
+        );
+        CREATE TABLE IF NOT EXISTS submission_meta (
+            thread_id TEXT, client_message_id TEXT, digest TEXT, source TEXT, target TEXT, intent TEXT,
+            PRIMARY KEY(thread_id,client_message_id)
+        );
+        CREATE TABLE IF NOT EXISTS run_devices (run_id TEXT PRIMARY KEY, source TEXT, target TEXT);
+        CREATE TABLE IF NOT EXISTS upload_receipts (
+            device TEXT, nonce TEXT, digest TEXT, artifact_id TEXT, PRIMARY KEY(device,nonce)
+        );
+        CREATE TABLE IF NOT EXISTS phone_commands (
+            id TEXT PRIMARY KEY, target TEXT, run_id TEXT, status TEXT, updated REAL
         );
         CREATE TABLE IF NOT EXISTS automation_runs (
             id TEXT PRIMARY KEY, automation_id TEXT NOT NULL, run_id TEXT UNIQUE,
@@ -570,11 +596,47 @@ class Database:
             return {r[0] for r in self._conn.execute("SELECT rel_path FROM artifacts")}
 
 
+    def desktop_sessions(self, now):
+        with self._lock, self._conn:
+            self._conn.execute("""DELETE FROM desktop_sessions WHERE expires<=? OR owner NOT IN
+                                (SELECT substr(digest,1,32) FROM device_tokens)""", (now,))
+            return {r["key"]:dict(r) for r in self._conn.execute(
+                "SELECT digest AS key,owner,session_id AS id,created,expires FROM desktop_sessions")}
+
+    def save_desktop(self, s):
+        with self._lock, self._conn:
+            self._conn.execute("INSERT INTO desktop_sessions VALUES (:key,:owner,:id,:created,:expires)",s)
+
+    def drop_desktop(self, key):
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM desktop_sessions WHERE digest=?", (key,))
+
     def register_device(self, token, device_id):
         digest = hashlib.sha256(token.encode()).hexdigest()
         with self._lock, self._conn:
             self._conn.execute("INSERT INTO device_tokens VALUES (?,?,?)", (digest, device_id, now_ts()))
         self.vault.remember(token)
+
+    def devices(self):
+        with self._lock:
+            return [dict(row) for row in self._conn.execute(
+                "SELECT substr(digest,1,32) AS id,device_id AS name,created_at FROM device_tokens")]
+
+    def revoke_device(self, key):
+        with self._lock, self._conn:
+            return self._conn.execute("DELETE FROM device_tokens WHERE substr(digest,1,32)=?", (key,)).rowcount
+
+    def phone_target(self, run_id):
+        with self._lock:
+            row = self._conn.execute("SELECT target FROM run_devices WHERE run_id=?", (run_id,)).fetchone()
+            return row[0] if row else None
+
+    def command_state(self, cid, target, run_id, status):
+        with self._lock, self._conn:
+            self._conn.execute("""INSERT INTO phone_commands VALUES (?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET status=excluded.status, updated=excluded.updated
+                WHERE phone_commands.target=excluded.target AND phone_commands.status='pending'""",
+                (cid, target, run_id, status, now_ts()))
 
     def reset_devices(self, keep):
         with self._lock, self._conn:
@@ -608,6 +670,45 @@ class Database:
         with self._lock, self._conn:
             self._conn.execute("UPDATE notifications SET read_at=COALESCE(read_at,?) WHERE id=?", (now_ts(), nid))
 
+    def _hidden_bots(self):
+        hidden = set()
+        for duplicate, original in self.duplicate_bots.items():
+            row = self._conn.execute("""
+                SELECT b.id FROM bots b JOIN bots o ON o.id=? AND o.id<>b.id
+                WHERE b.id=? AND b.name=o.name AND b.shape=o.shape AND b.color=o.color
+                  AND b.system_prompt=o.system_prompt AND b.is_primary=0 AND b.status='idle'
+                  AND b.appearance_revision=0 AND b.updated_at=b.created_at
+                  AND b.connected_apps_json='[]' AND b.default_project_id IS NULL AND b.model_override=''
+                  AND NOT EXISTS (SELECT 1 FROM threads t WHERE t.bot_id=b.id AND
+                     (t.kind NOT IN ('bot','quick') OR t.pinned OR t.project_id IS NOT NULL OR t.title<>b.name
+                      OR EXISTS (SELECT 1 FROM messages m WHERE m.thread_id=t.id)))
+                  AND NOT EXISTS (SELECT 1 FROM runs WHERE bot_id=b.id)
+                  AND NOT EXISTS (SELECT 1 FROM artifacts WHERE bot_id=b.id)
+                  AND NOT EXISTS (SELECT 1 FROM automations WHERE bot_id=b.id)
+                  AND NOT EXISTS (SELECT 1 FROM memories WHERE scope_id=b.id)
+                  AND NOT EXISTS (SELECT 1 FROM projects WHERE instr(bot_ids_json,b.id)>0)
+                  AND NOT EXISTS (SELECT 1 FROM skills WHERE instr(bot_ids_json,b.id)>0)
+            """, (original, duplicate)).fetchone()
+            if row:
+                hidden.add(duplicate)
+        return hidden
+
+    def _hidden_threads(self):
+        # Only the reviewed legacy quick chats paired with the retained original.
+        hidden = set()
+        for original in set(self.duplicate_bots.values()):
+            for row in self._conn.execute("""
+                SELECT t.id FROM threads t JOIN bots b ON b.id=t.bot_id
+                WHERE b.id=? AND t.kind='quick' AND t.title=b.name AND NOT t.pinned
+                  AND t.project_id IS NULL AND t.created_at BETWEEN b.created_at AND b.created_at+2
+                  AND t.updated_at=t.created_at
+                  AND NOT EXISTS (SELECT 1 FROM messages WHERE thread_id=t.id)
+                  AND NOT EXISTS (SELECT 1 FROM runs WHERE thread_id=t.id)
+                  AND NOT EXISTS (SELECT 1 FROM artifacts WHERE thread_id=t.id)
+            """, (original,)):
+                hidden.add(row["id"])
+        return hidden
+
     def summary(self):
         with self._lock:
             threads = [dict(r) for r in self._conn.execute("""
@@ -615,6 +716,9 @@ class Database:
                     (SELECT substr(content,1,120) FROM messages m WHERE m.thread_id=t.id
                      ORDER BY created_at DESC,rowid DESC LIMIT 1) preview
                 FROM threads t ORDER BY pinned DESC,updated_at DESC""")]
+            hidden = self._hidden_bots()
+            empty = self._hidden_threads()
+            threads = [t for t in threads if t["bot_id"] not in hidden and t["id"] not in empty]
             active = [dict(r) for r in self._conn.execute("""
                 SELECT id,thread_id,bot_id,status,active_tool,started_at FROM runs WHERE finished_at IS NULL""")]
             count = self._conn.execute("SELECT count(*) FROM automations WHERE enabled=1").fetchone()[0]
@@ -705,17 +809,24 @@ class Database:
             return {r["key"]: r["value"] for r in rows}
 
     # ---------- Bots ----------
+    @staticmethod
+    def _bot(row):
+        bot = dict(row)
+        bot["appearance"] = json.loads(bot.pop("appearance_json") or "null")
+        return bot
+
     def list_bots(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM bots ORDER BY is_primary DESC, updated_at DESC"
             ).fetchall()
-            return [dict(r) for r in rows]
+            hidden = self._hidden_bots()
+            return [self._bot(r) for r in rows if r["id"] not in hidden]
 
     def get_bot(self, bot_id: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute("SELECT * FROM bots WHERE id = ?", (bot_id,)).fetchone()
-            return dict(row) if row else None
+            return self._bot(row) if row else None
 
     def create_bot(
         self,
@@ -729,6 +840,7 @@ class Database:
         default_project_id: str | None = None,
         connected_apps: list[str] | None = None,
         memory: list[str] | None = None,
+        appearance: dict | None = None,
     ) -> dict[str, Any]:
         ts = now_ts()
         bot_id = short_id("bot")
@@ -747,6 +859,9 @@ class Database:
                 "INSERT INTO threads (id, bot_id, kind, title, updated_at, created_at) VALUES (?, ?, 'bot', ?, ?, ?)",
                 (f"thread-{bot_id}", bot_id, name, ts, ts),
             )
+            if appearance:
+                self._conn.execute("UPDATE bots SET appearance_json=?, appearance_revision=1 WHERE id=?",
+                                   (json.dumps(appearance), bot_id))
             if memory:
                 self.replace_bot_memories(bot_id, memory)
             self._conn.commit()
@@ -759,9 +874,20 @@ class Database:
         if fields.get("connected_apps") is not None:
             updates["connected_apps_json"] = json.dumps(fields["connected_apps"])
         updates["updated_at"] = now_ts()
+        check = ""
+        params = [bot_id]
+        if "appearance" in fields:
+            rev = fields.get("expected_revision")
+            if rev is None:
+                raise ProtocolConflict("revision_required")
+            updates.update(appearance_json=json.dumps(fields["appearance"]), appearance_revision=rev + 1)
+            check = " AND appearance_revision=?"
+            params.append(rev)
         cols = ", ".join(f"{k} = ?" for k in updates)
         with self._lock, self._conn:
-            cur = self._conn.execute(f"UPDATE bots SET {cols} WHERE id = ?", (*updates.values(), bot_id))
+            cur = self._conn.execute(f"UPDATE bots SET {cols} WHERE id = ?{check}", (*updates.values(), *params))
+            if check and not cur.rowcount and self.get_bot(bot_id):
+                raise ProtocolConflict("stale_revision")
             if cur.rowcount and fields.get("memory") is not None:
                 self.replace_bot_memories(bot_id, fields["memory"])
             return self.get_bot(bot_id)
@@ -820,7 +946,9 @@ class Database:
                 ).fetchall()
             else:
                 rows = self._conn.execute("SELECT * FROM threads ORDER BY updated_at DESC").fetchall()
-            return [dict(r) for r in rows]
+            hidden = self._hidden_bots()
+            empty = self._hidden_threads()
+            return [dict(r) for r in rows if r["bot_id"] not in hidden and r["id"] not in empty]
 
     def create_quick_thread(self, title: str, bot_id: str = "bot-guide") -> dict[str, Any]:
         ts = now_ts()
@@ -872,7 +1000,22 @@ class Database:
                                      (thread_id, key)).fetchone()
             return row[0] if row else None
 
-    def submit_message(self, thread_id, bot_id, content, meta, existing_run_id, client_id, parent_run_id=None):
+    def receipt(self, tid, nonce):
+        with self._lock:
+            if not self.get_thread(tid):
+                raise ProtocolConflict("unknown_thread")
+            row = self._conn.execute("""SELECT s.message_id,s.run_id,s.mode,r.status,m.id AS present
+                FROM submissions s LEFT JOIN messages m ON s.message_id=m.id LEFT JOIN runs r ON s.run_id=r.id
+                WHERE s.thread_id=? AND s.client_message_id=?""", (tid, nonce)).fetchone()
+            if not row:
+                return {"message_id": None}
+            result = dict(row)
+            if not result.pop("present"):
+                raise ProtocolConflict("receipt_archived")
+            return result
+
+    def submit_message(self, thread_id, bot_id, content, meta, existing_run_id, client_id, parent_run_id=None,
+                       *, digest="", source="", target="", intent="", expected=None):
         """One SQLite transaction per user turn, including steering and retry receipts."""
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -881,17 +1024,30 @@ class Database:
                     "SELECT * FROM submissions WHERE thread_id=? AND client_message_id=?", (thread_id, client_id)
                 ).fetchone()
                 if row:
+                    saved = self._conn.execute("SELECT digest FROM submission_meta WHERE thread_id=? AND client_message_id=?",
+                                               (thread_id, client_id)).fetchone()
+                    if saved and saved[0] != digest:
+                        raise ProtocolConflict("id_conflict")
                     old = self._conn.execute("SELECT * FROM messages WHERE id=?", (row["message_id"],)).fetchone()
                     msg = dict(old) if old else {"id": row["message_id"]}
                     if old:
                         msg["meta"] = json.loads(msg.pop("meta_json"))
                     return {"mode": row["mode"], "run_id": row["run_id"], "message": msg, "replayed": True}
+            if intent == "steer" and (not expected or expected != existing_run_id):
+                raise ProtocolConflict("stale_run")
             msg = self.add_message(thread_id, bot_id, "user", content, meta, commit=False)
             rid = existing_run_id or self.create_run(thread_id, bot_id, content, commit=False, parent_run_id=parent_run_id)["id"]
+            if not existing_run_id:
+                target = self.phone_target(parent_run_id) or target
+                self._conn.execute("INSERT INTO run_devices VALUES (?,?,?)", (rid, source, target))
+            else:
+                target = self.phone_target(rid)
             mode = "steered" if existing_run_id else "started"
             if client_id:
                 self._conn.execute("INSERT INTO submissions VALUES (?,?,?,?,?)",
                                    (thread_id, client_id, msg["id"], rid, mode))
+                self._conn.execute("INSERT INTO submission_meta VALUES (?,?,?,?,?,?)",
+                                   (thread_id, client_id, digest, source, target, intent))
             return {"mode": mode, "run_id": rid, "message": msg}
 
     def add_message(
@@ -1007,6 +1163,18 @@ class Database:
                 else:
                     card["status"] = current["status"] if current else "expired"
             out.append(d)
+        attachments = [a for msg in out for a in (msg["meta"].get("attachments") or [])
+                       if isinstance(a, dict) and isinstance(a.get("id"), str)]
+        ids = list({a["id"] for a in attachments})
+        versions = {}
+        for start in range(0, len(ids), 500):
+            batch = ids[start:start+500]
+            rows = self._conn.execute(f"""SELECT a.id,a.series_id,a.version,
+                (SELECT MAX(version) FROM artifacts WHERE series_id=a.series_id) AS latest_version
+                FROM artifacts a WHERE a.id IN ({",".join("?" for _ in batch)})""", batch)
+            versions.update((row["id"], dict(row)) for row in rows)
+        for a in attachments:
+            a.update(versions.get(a["id"], {}))
         return out
 
     # ---------- Runs ----------
@@ -1280,11 +1448,22 @@ class Database:
         project_id: str | None = None,
         excerpt: str = "",
         previous_id: str | None = None,
+        upload: tuple[str, str, str] | None = None,
     ) -> dict[str, Any]:
         aid = short_id("file")
         ts = now_ts()
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
+            if upload:
+                row = self._conn.execute("SELECT * FROM upload_receipts WHERE device=? AND nonce=?", upload[:2]).fetchone()
+                if row:
+                    if row["digest"] != upload[2]:
+                        raise ProtocolConflict("id_conflict")
+                    artifact = self.get_artifact(row["artifact_id"])
+                    if not artifact:
+                        raise ProtocolConflict("upload_archived")
+                    return artifact
+                self._conn.execute("INSERT INTO upload_receipts VALUES (?,?,?,?)", (*upload, aid))
             series, version, sources = aid, 1, []
             if previous_id:
                 old = self.get_artifact(previous_id)

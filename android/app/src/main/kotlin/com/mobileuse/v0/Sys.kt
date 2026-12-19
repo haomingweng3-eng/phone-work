@@ -366,6 +366,123 @@ internal object Sys {
             .put("local", f.format(Date(next.triggerTime))).put("pkg", next.showIntent?.creatorPackage ?: JSONObject.NULL))
     }
 
+    /**
+     * 调用系统内置「时钟」应用官方 ACTION_SET_ALARM 接口创建真实可见、带课程标签并已开启的闹钟。
+     * 在 ColorOS 上会在「时钟」列表里真实生成闹钟并点亮状态栏闹钟图标。
+     */
+    fun setSystemClockAlarm(ctx: Context, hour: Int, minute: Int, label: String): JSONObject {
+        if (hour !in 0..23 || minute !in 0..59) {
+            return JSONObject().put("ok", false).put("error", "闹钟时间无效：$hour:$minute")
+        }
+        val intent = Intent(android.provider.AlarmClock.ACTION_SET_ALARM).apply {
+            putExtra(android.provider.AlarmClock.EXTRA_HOUR, hour)
+            putExtra(android.provider.AlarmClock.EXTRA_MINUTES, minute)
+            putExtra(android.provider.AlarmClock.EXTRA_SKIP_UI, true)
+            if (label.isNotBlank()) putExtra(android.provider.AlarmClock.EXTRA_MESSAGE, label.trim())
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val hm = String.format(Locale.ROOT, "%02d:%02d", hour, minute)
+        return try {
+            ctx.startActivity(intent)
+            JSONObject().put("ok", true).put("hour", hour).put("minute", minute).put("hm", hm).put("label", label)
+        } catch (e: RuntimeException) {
+            // Fallback to AlarmManager.setAlarmClock if device has no Clock app handler
+            setSilentAlarm(ctx, JSONObject().put("hour", hour).put("minute", minute).put("label", label))
+        }
+    }
+
+    /**
+     * 后台静默设置真实系统闹钟（AlarmManager.setAlarmClock），不拉起时钟界面、不切换当前页面。
+     * 参数：{hour(0..23), minute(0..59), label?, detail?, year?, month?, day?}。
+     * 如果指定日期时间已过（例如演示查历史某天课表并按该课时间定闹钟），自动顺延到下一次该整点时刻，与系统时钟行为一致。
+     */
+    fun setSilentAlarm(ctx: Context, req: JSONObject): JSONObject {
+        val hour = req.optInt("hour", -1)
+        val minute = req.optInt("minute", -1)
+        if (hour !in 0..23 || minute !in 0..59) {
+            return JSONObject().put("ok", false).put("error", "闹钟时间无效：$hour:$minute")
+        }
+        val label = req.optString("label", "").trim().ifEmpty { "课程闹钟" }
+        val detail = req.optString("detail", "").trim()
+        val zone = java.time.ZoneId.systemDefault()
+        val now = java.time.ZonedDateTime.now(zone)
+        var target = if (req.has("year") && req.has("month") && req.has("day")) {
+            runCatching {
+                java.time.ZonedDateTime.of(
+                    req.getInt("year"), req.getInt("month"), req.getInt("day"),
+                    hour, minute, 0, 0, zone,
+                )
+            }.getOrElse { now.withHour(hour).withMinute(minute).withSecond(0).withNano(0) }
+        } else {
+            now.withHour(hour).withMinute(minute).withSecond(0).withNano(0)
+        }
+        if (!target.isAfter(now)) {
+            target = now.withHour(hour).withMinute(minute).withSecond(0).withNano(0)
+            if (!target.isAfter(now)) target = target.plusDays(1)
+        }
+        val triggerMs = target.toInstant().toEpochMilli()
+        val hm = String.format(Locale.ROOT, "%02d:%02d", hour, minute)
+        val reqCode = 4200 + (Math.abs("$hm|$label".hashCode()) % 5000)
+
+        val nm = ctx.getSystemService(android.app.NotificationManager::class.java)
+        if (nm != null) com.phonework.grokbot.phone.CourseAlarmReceiver.ensureChannel(nm)
+
+        val fireIntent = Intent(ctx, com.phonework.grokbot.phone.CourseAlarmReceiver::class.java).apply {
+            action = com.phonework.grokbot.phone.CourseAlarmReceiver.ACTION_FIRE
+            putExtra(com.phonework.grokbot.phone.CourseAlarmReceiver.EXTRA_LABEL, label)
+            putExtra(com.phonework.grokbot.phone.CourseAlarmReceiver.EXTRA_TIME_TEXT, hm)
+            putExtra(com.phonework.grokbot.phone.CourseAlarmReceiver.EXTRA_DETAIL, detail)
+            putExtra(com.phonework.grokbot.phone.CourseAlarmReceiver.EXTRA_NOTIF_ID, reqCode)
+        }
+        val alarmPi = android.app.PendingIntent.getBroadcast(
+            ctx, reqCode, fireIntent,
+            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
+        )
+        val showIntent = Intent(ctx, com.phonework.grokbot.MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val showPi = android.app.PendingIntent.getActivity(
+            ctx, reqCode + 20000, showIntent,
+            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val am = ctx.getSystemService(android.app.AlarmManager::class.java)
+            ?: return JSONObject().put("ok", false).put("error", "无法获取 AlarmManager")
+        try {
+            am.setAlarmClock(android.app.AlarmManager.AlarmClockInfo(triggerMs, showPi), alarmPi)
+        } catch (se: SecurityException) {
+            am.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerMs, alarmPi)
+        }
+
+        // Persist record locally for auditing / listing
+        runCatching {
+            val file = java.io.File(ctx.filesDir, "background_alarms.json")
+            val arr = if (file.exists()) JSONArray(file.readText(StandardCharsets.UTF_8)) else JSONArray()
+            val nextArr = JSONArray()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                if (item.optInt("req_code") != reqCode && item.optLong("trigger_ms") > System.currentTimeMillis() - 60_000L) {
+                    nextArr.put(item)
+                }
+            }
+            nextArr.put(JSONObject().put("req_code", reqCode).put("hour", hour).put("minute", minute)
+                .put("hm", hm).put("label", label).put("detail", detail).put("trigger_ms", triggerMs))
+            file.writeText(nextArr.toString(2), StandardCharsets.UTF_8)
+        }
+
+        val f = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.ROOT)
+        f.timeZone = TimeZone.getDefault()
+        return JSONObject()
+            .put("ok", true)
+            .put("hour", hour)
+            .put("minute", minute)
+            .put("hm", hm)
+            .put("label", label)
+            .put("trigger_ms", triggerMs)
+            .put("local", f.format(Date(triggerMs)))
+            .put("next_alarm", nextAlarm(ctx).opt("next"))
+    }
+
     /** 清掉一个 App 的后台进程（它已经不在前台时才清得掉；「关掉这个 App」先回桌面再清）。 */
     fun killBackground(ctx: Context, pkg: String): JSONObject {
         ctx.getSystemService(ActivityManager::class.java)!!.killBackgroundProcesses(pkg)
@@ -444,11 +561,41 @@ internal object Sys {
      * 要日历权限（设置页上点「允许」，系统弹框你点）；没给回 error=no_permission，找不到本机日历回 no_local_calendar。
      */
     fun calendar(ctx: Context, req: JSONObject): JSONObject {
-        val granted = listOf(android.Manifest.permission.READ_CALENDAR, android.Manifest.permission.WRITE_CALENDAR)
-            .all { ctx.checkSelfPermission(it) == android.content.pm.PackageManager.PERMISSION_GRANTED }
+        val op = req.optString("op", "add")
+        val needPerms = if (op == "list") listOf(android.Manifest.permission.READ_CALENDAR)
+        else listOf(android.Manifest.permission.READ_CALENDAR, android.Manifest.permission.WRITE_CALENDAR)
+        val granted = needPerms.all { ctx.checkSelfPermission(it) == android.content.pm.PackageManager.PERMISSION_GRANTED }
         if (!granted) return JSONObject().put("ok", false).put("error", "no_permission")
-        if (req.optString("op", "add") != "add") return JSONObject().put("ok", false).put("error", "不认得的 op：" + req.optString("op"))
         val cr = ctx.contentResolver
+        if (op == "list") {
+            val start = req.getLong("start_ms")
+            val end = req.getLong("end_ms")
+            val uriBuilder = CalendarContract.Instances.CONTENT_URI.buildUpon()
+            android.content.ContentUris.appendId(uriBuilder, start)
+            android.content.ContentUris.appendId(uriBuilder, end)
+            val projection = arrayOf(
+                CalendarContract.Instances.EVENT_ID,
+                CalendarContract.Instances.TITLE,
+                CalendarContract.Instances.EVENT_LOCATION,
+                CalendarContract.Instances.DESCRIPTION,
+                CalendarContract.Instances.BEGIN,
+                CalendarContract.Instances.END,
+            )
+            val events = JSONArray()
+            cr.query(uriBuilder.build(), projection, null, null, "${CalendarContract.Instances.BEGIN} ASC")?.use { c ->
+                while (c.moveToNext()) {
+                    events.put(JSONObject()
+                        .put("id", c.getLong(0))
+                        .put("title", c.getString(1) ?: "")
+                        .put("location", c.getString(2) ?: "")
+                        .put("description", c.getString(3) ?: "")
+                        .put("begin", c.getLong(4))
+                        .put("end", c.getLong(5)))
+                }
+            }
+            return JSONObject().put("ok", true).put("events", events)
+        }
+        if (op != "add") return JSONObject().put("ok", false).put("error", "不认得的 op：$op")
         val cal = cr.query(CalendarContract.Calendars.CONTENT_URI, arrayOf(CalendarContract.Calendars._ID), "${CalendarContract.Calendars.ACCOUNT_TYPE}=? AND ${CalendarContract.Calendars.VISIBLE}=1",
             arrayOf(CalendarContract.ACCOUNT_TYPE_LOCAL), null)?.use { if (it.moveToFirst()) it.getLong(0) else null }
             ?: return JSONObject().put("ok", false).put("error", "no_local_calendar")
@@ -461,6 +608,8 @@ internal object Sys {
         val v = android.content.ContentValues().apply {
             put(CalendarContract.Events.CALENDAR_ID, cal)
             put(CalendarContract.Events.TITLE, title)
+            val loc = req.optString("location", "").trim()
+            if (loc.isNotEmpty()) put(CalendarContract.Events.EVENT_LOCATION, loc)
             put(CalendarContract.Events.DTSTART, start)
             put(CalendarContract.Events.DTEND, end)
             put(CalendarContract.Events.EVENT_TIMEZONE, req.optString("tz", "Asia/Shanghai"))

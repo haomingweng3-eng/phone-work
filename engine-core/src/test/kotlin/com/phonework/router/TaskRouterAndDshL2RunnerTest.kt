@@ -50,6 +50,9 @@ class TaskRouterAndDshL2RunnerTest {
 
         val r9 = TaskRouter.route(RouterInput("查明天南京到济南的高铁票"))
         assertEquals(ExecutionRoute.CLOUD_VM, r9.route)
+
+        val r10 = TaskRouter.route(RouterInput("去手机上的i山大看看明天有没有课"))
+        assertEquals(ExecutionRoute.PHONE_L2, r10.route)
     }
 
     @Test

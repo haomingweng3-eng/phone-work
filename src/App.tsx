@@ -86,6 +86,7 @@ function mapCloudAttachment(a: CloudArtifact): AttachmentItem {
     kind,
     size: formatBytes(a.size_bytes),
     downloadUrl: cloudClient.artifactDownloadUrl(a.id),
+    latestVersion:a.latest_version, seriesId:a.series_id, version:a.version,
     mimeType: a.mime_type,
   }
 }
@@ -170,14 +171,15 @@ function mapCloudMessage(raw: Record<string, unknown>): ChatMessage {
   }
 
   const rawTakeover = meta.takeoverRequest as Record<string, unknown> | undefined
-  if (!approvalCard && rawTakeover) {
+  const waitingForTakeover = !approvalCard && rawTakeover?.status === 'waiting'
+  if (waitingForTakeover) {
     approvalCard = {
       id: `takeover-${String(raw.id || Date.now())}`,
       kind: 'login',
-      title: '需要你在手机上接管云电脑',
+      title: ['login', 'qr_code', 'login_wall'].includes(String(rawTakeover.reason)) ? '等待登录' : '需要你接管',
       description: String(raw.content || '请点击下方进入云电脑实时画面完成登录或验证，完成后交还给 Bot。'),
       meta: String(rawTakeover.url || '云端 Chromium · 接管时 Bot 自动暂停'),
-      status: rawTakeover.status === 'handed_back' ? 'approved' : rawTakeover.status === 'expired' ? 'expired' : 'pending',
+      status: 'pending',
       actionLabel: '接管电脑',
       secondaryLabel: '稍后处理',
     }
@@ -187,10 +189,11 @@ function mapCloudMessage(raw: Record<string, unknown>): ChatMessage {
     id: String(raw.id || `m-${Date.now()}`),
     botId: String(raw.bot_id || 'bot-guide'),
     role: raw.role === 'user' ? 'user' : 'bot',
-    content: String(raw.content || ''),
+    content: waitingForTakeover ? '' : String(raw.content || ''),
     timestamp: formatTimeShort(typeof raw.created_at === 'number' ? raw.created_at : undefined),
     computerSteps,
     attachments,
+    cards: Array.isArray(meta.cards) ? meta.cards : [],
     approvalCard,
     secureStoreCard: meta.secureStoreCard as ChatMessage['secureStoreCard'],
     skillDraft: meta.skillDraft as ChatMessage['skillDraft'],
@@ -203,6 +206,8 @@ function mapCloudBot(raw: Record<string, unknown>, computer?: Record<string, unk
   return {
     id: String(raw.id),
     name: String(raw.name || 'Bot'),
+    appearance: raw.appearance as Bot['appearance'],
+    revision: Number(raw.appearance_revision || 0),
     shape: (raw.shape as BotShape) || existing?.shape || 'circle',
     color: String(raw.color || existing?.color || '#111111'),
     eyeTilt: typeof raw.eye_tilt === 'number' ? raw.eye_tilt : 0,
@@ -250,7 +255,7 @@ const PHONE_GO_APP_RE = new RegExp(
   'i',
 )
 const PHONE_LIFE_ACTION_RE =
-  /点外卖|打车|打个车|叫车|发微信|回微信|看微信|刷抖音|刷小红书|加购|查快递|查订单|扫一扫|出示付款码|出示乘车码/i
+  /点外卖|打车|打个车|叫车|发微信|回微信|看微信|刷抖音|刷小红书|加购|查快递|查订单|扫一扫|出示付款码|出示乘车码|i山大|查课表|看课表|有什么课|明天的课|今天的课|课程表/i
 
 function shouldRouteToPhone(
   rawText: string,
@@ -377,6 +382,7 @@ export function App() {
       setPending(prev => open || prev ? items : null)
     }).catch(() => { if (open) window.alert('待办加载失败') })
   }, [])
+  const [cropDraft, setCropDraft] = useState<{thread:string,file:File}>()
   const [computerModal, setComputerModal] = useState<{
     botId: string
     takeover: boolean
@@ -388,6 +394,23 @@ export function App() {
 
   const sseStopRef = useRef<(() => void) | null>(null)
   const phoneWsRef = useRef<WebSocket | null>(null)
+  const routeSlotRef = useRef<HTMLDivElement | null>(null)
+
+  // Guard: routeSlotRef hosts mutually exclusive views; prune any orphaned zombie DOM siblings
+  // if Android WebView / React concurrent commits ever leave a detached view node behind.
+  useEffect(() => {
+    const slot = routeSlotRef.current
+    if (!slot) return
+    const pruneOrphans = () => {
+      while (slot.children.length > 1) {
+        slot.firstElementChild?.remove()
+      }
+    }
+    pruneOrphans()
+    const obs = new MutationObserver(pruneOrphans)
+    obs.observe(slot, { childList: true })
+    return () => obs.disconnect()
+  }, [])
 
   const refreshWorkspace = useCallback(async () => {
     const [projectData, artifacts] = await Promise.all([cloudClient.listProjects(), cloudClient.listArtifacts()])
@@ -410,34 +433,33 @@ export function App() {
         ...(data.quick_threads as Record<string, unknown>[] || []),
         ...(data.project_threads as Record<string, unknown>[] || [])]
       sseStopRef.current?.()
-      flushSync(() => {
-        setSummaryOnly(summary)
-        setPendingCount(Number(data.pending_count || 0))
-        setAutoCount(Number(data.active_automations || 0))
-        setCloudConnected(true)
-        setConversations(prev => threads.map(t => {
-          const next = mapQuickThread(t)
-          if (summary) next.messages = prev.find(c => c.id === next.id)?.messages || []
-          return next
+      setSummaryOnly(summary)
+      setPendingCount(Number(data.pending_count || 0))
+      setAutoCount(Number(data.active_automations || 0))
+      setCloudConnected(true)
+      setConversations(prev => threads.map(t => {
+        const next = mapQuickThread(t)
+        if (summary) next.messages = prev.find(c => c.id === next.id)?.messages || []
+        return next
+      }))
+      const active = (data.active_runs || []) as (LiveRun & { thread_id: string; status?: string })[]
+      setRuns(Object.fromEntries(active.map((run) => [run.thread_id,
+        { ...run, partial: run.partial || '', steps: run.steps || [] }])))
+      if (data.profile) setProfile(data.profile as CloudProfile)
+
+      const computer = (data.computer || {}) as Record<string, unknown>
+      const rawBots = (data.bots as Array<Record<string, unknown>> | undefined) || []
+      if (rawBots.length > 0) {
+        setBots(rawBots.map((b) => {
+          const bot = mapCloudBot(b, computer)
+          if (summary) bot.preview = String(all.find(t => t.id === b.thread_id)?.preview || bot.statusText)
+          bot.computer.needsHumanTakeover = active.some((run) =>
+            run.thread_id === 'thread-' + bot.id && run.status === 'waiting_takeover')
+          return bot
         }))
-        const active = (data.active_runs || []) as (LiveRun & { thread_id: string; status?: string })[]
-        setRuns(Object.fromEntries(active.map((run) => [run.thread_id,
-          { ...run, partial: run.partial || '', steps: run.steps || [] }])))
-        if (data.profile) setProfile(data.profile as CloudProfile)
+      }
 
-        const computer = (data.computer || {}) as Record<string, unknown>
-        const rawBots = (data.bots as Array<Record<string, unknown>> | undefined) || []
-        if (rawBots.length > 0) {
-          setBots(rawBots.map((b) => {
-            const bot = mapCloudBot(b, computer)
-            if (summary) bot.preview = String(all.find(t => t.id === b.thread_id)?.preview || bot.statusText)
-            bot.computer.needsHumanTakeover = active.some((run) =>
-              run.thread_id === 'thread-' + bot.id && run.status === 'waiting_takeover')
-            return bot
-          }))
-        }
-
-        if (summary) return
+      if (!summary) {
         const rawMsgsByBot = (data.messages_by_bot || {}) as Record<string, Array<Record<string, unknown>>>
         const nextMsgs: Record<string, ChatMessage[]> = {}
         for (const [bid, list] of Object.entries(rawMsgsByBot)) {
@@ -452,7 +474,7 @@ export function App() {
 
         const rawAutos = (data.automations as Array<Record<string, unknown>> | undefined) || []
         setAutomations(rawAutos.map(mapRoutine))
-      })
+      }
       if (typeof data.last_seq === 'number') {
         lastEvent.current = data.last_seq
         cloudClient.setLastSeq(data.last_seq, true)
@@ -473,6 +495,15 @@ export function App() {
     if (['run.started', 'run.failed', 'approval.required', 'approval.resolved', 'takeover.required',
       'takeover.resolved', 'run.completed', 'run.cancelled'].includes(ev.type)) refreshAttention()
     const payload = ev.payload || {}
+    if (ev.type === 'bot.updated') {
+      const host = cloudClient.getServerUrl()
+      void cloudClient.listBots().then(({bots}) => {
+        const fresh = bots.find(b => b.id === payload.bot_id)
+        if (!fresh || host !== cloudClient.getServerUrl()) return
+        setBots(prev => prev.map(b => b.id === fresh.id && Number(fresh.appearance_revision) > (b.revision ?? 0)
+          ? {...b, appearance:fresh.appearance as Bot['appearance'], revision:Number(fresh.appearance_revision)} : b))
+      }).catch(() => {})
+    }
     if (ev.type === 'automation.updated') {
       void cloudClient.listAutomations().then(({ automations }) => { setAutomations(automations.map(mapRoutine)); setAutoCount(automations.filter(a => a.enabled).length) }).catch(() => {})
       return
@@ -493,6 +524,7 @@ export function App() {
     const finished = ['run.completed', 'run.cancelled', 'run.failed'].includes(ev.type)
     if (ev.run_id && (finished || ['run.started', 'run.step', 'run.steps.updated', 'message.delta'].includes(ev.type))) {
       const id = ev.run_id
+      if (finished) queueMicrotask(() => window.dispatchEvent(new CustomEvent('pw-terminal',{detail:{id,tid,type:ev.type}})))
       setRuns((prev) => {
         const current = prev[tid]
         if (finished) {
@@ -619,6 +651,15 @@ export function App() {
       return
     }
 
+    if (ev.type === 'takeover.resolved' && !quick) {
+      setBots((prev) => prev.map((b) => tid === 'thread-' + b.id ? {
+        ...b,
+        status: payload.status === 'expired' ? 'idle' : 'working',
+        statusText: payload.status === 'expired' ? '任务已停止' : '继续处理',
+        computer: { ...b.computer, needsHumanTakeover: false },
+      } : b))
+      return
+    }
     if (ev.type === 'approval.required' || ev.type === 'takeover.required') {
       const bid = ev.thread_id.startsWith('thread-') ? ev.thread_id.slice('thread-'.length) : ''
       if (bid) {
@@ -628,7 +669,8 @@ export function App() {
               ? {
                   ...b,
                   status: 'needs_attention',
-                  statusText: ev.type === 'takeover.required' ? '需要你手机接管屏幕' : '等待你批准敏感操作',
+                  statusText: ev.type === 'approval.required' ? '等待你批准敏感操作'
+                    : ['login', 'qr_code', 'login_wall'].includes(String(payload.reason)) ? '等待登录' : '等待你接管',
                   computer: { ...b.computer, needsHumanTakeover: ev.type === 'takeover.required' },
                 }
               : b,
@@ -671,7 +713,7 @@ export function App() {
     sseStopRef.current?.()
     sseStopRef.current = cloudClient.subscribeEvents(ev => {
       if (ev.type === 'resync_required') { void hydrateFromCloud(); return }
-      flushSync(() => handleCloudEvent(ev))
+      handleCloudEvent(ev)
       lastEvent.current = Math.max(lastEvent.current, ev.seq)
     })
     return () => sseStopRef.current?.()
@@ -789,7 +831,7 @@ export function App() {
           !previous.has(m.id) || /^(u|p)-[0-9]+$/.test(m.id)))
         return direction === 'after' ? [...kept, ...loaded] : [...loaded, ...kept]
       }
-      flushSync(() => {
+      const applyPage = () => {
         if (tid.startsWith('thread-')) {
           const bid = tid.slice(7)
           setMessagesByBot(prev => ({ ...prev, [bid]: merge(prev[bid] || []) }))
@@ -799,7 +841,9 @@ export function App() {
           after: direction === 'before' ? old.after : result.has_newer ? loaded[loaded.length - 1].id : '',
           error: false,
         }))
-      })
+      }
+      if (direction === 'before') flushSync(applyPage)
+      else applyPage()
     } catch {
       if (serial === pageSerial.current) setPage(old => ({ ...old, error: true }))
     }
@@ -843,7 +887,7 @@ export function App() {
     setRoute({ view: 'bot-chat', botId })
   }
 
-  const uploads = useRef(new WeakMap<File, { scope: string; id: string }>())
+
   const phoneBusyRef = useRef(false)
   const phoneMsgSeq = useRef(0)
   const nextPhoneMsgId = useCallback((prefix: 'u' | 'p') => {
@@ -936,7 +980,20 @@ export function App() {
       const runPhoneCommand = () => {
         if (dispatched) return
         dispatched = true
-        void unifiedBridge.dispatch(text, botId, true, clientMessageId).then(async (res) => {
+        void unifiedBridge.dispatch(text, botId, true, clientMessageId, (_st, detail) => {
+          if (!detail) return
+          setRuns(prev => {
+            const cur = prev[threadId]
+            if (!cur || cur.id !== runId) return prev
+            return {
+              ...prev,
+              [threadId]: {
+                ...cur,
+                steps: [{ id: 'phone-exec', label: detail, status: 'running' }],
+              },
+            }
+          })
+        }).then(async (res) => {
           if (res.status === 'needs_permission' && window.confirm('手机操作需要权限，前往无障碍设置？')) {
             await unifiedBridge.openAccessibilitySettings()
           }
@@ -946,6 +1003,7 @@ export function App() {
             role: 'bot',
             content: formatPhoneReply(res),
             timestamp: formatTimeShort(),
+            computerSteps: res.steps?.length ? res.steps : undefined,
           })
         }).catch(() => {
           appendPhoneMessage(botId, threadId, {
@@ -971,32 +1029,55 @@ export function App() {
       return accepted
     }
     if (!cloudClient.isConfigured()) return { ok: false, status: 'failed', error: '请先连接云电脑' }
-    const host = cloudClient.getServerUrl()
-    const scope = host + '/' + threadId
-    const ids: string[] = []
+    const box = await cloudClient.pending(threadId)
     let submitted = false
     try {
-      for (const file of files) {
-        if (cloudClient.getServerUrl() !== host) throw new Error('连接已切换')
-        const cached = uploads.current.get(file)
-        const id = cached?.scope === scope ? cached.id : (await cloudClient.uploadFile(file, threadId, botId)).id
-        if (!id) throw new Error('未收到附件编号')
-        uploads.current.set(file, { scope, id })
-        ids.push(id)
+      const prior = await box.get()
+      const nonce = clientMessageId || crypto.randomUUID()
+      if (prior?.submitted) {
+        submitted = true
+        const ack = await cloudClient.receipt(threadId, prior.nonce)
+        if (ack.message_id && ack.run_id) {
+          await box.clear()
+          if (prior.nonce === nonce) { void hydrateFromCloud(); return accepted }
+        } else if (ack.message_id !== null || prior.nonce !== nonce) {
+          throw new Error('上一条消息仍待核对')
+        }
       }
-      if (cloudClient.getServerUrl() !== host) throw new Error('连接已切换')
-      submitted = true
-      const res = await cloudClient.sendMessage(threadId, text, ids, clientMessageId)
+      const active = runs[threadId]?.id
+      const turn = prior?.nonce === nonce ? prior : {
+        nonce, thread:threadId, text, files, ids:[] as string[], submitted:false,
+        run:active?.startsWith('phone-') ? undefined : active,
+      }
+      submitted = false
+      if (!prior || prior.nonce !== nonce) await box.save(turn)
+      for (let i = turn.ids.length; i < turn.files.length; i++) {
+        const file = turn.files[i]
+        const {id} = await cloudClient.uploadFile(file, threadId, botId, undefined, nonce + '-' + i)
+        if (!id) throw new Error('未收到附件编号')
+        turn.ids.push(id)
+        await box.save(turn)
+      }
+      submitted = turn.submitted = true
+      await box.save(turn)
+      const res = await cloudClient.sendMessage(threadId, turn.text, turn.ids, nonce, turn.run)
       if (!res.run_id || (res.mode !== 'started' && res.mode !== 'steered')) throw new Error('未确认提交')
-      if (ids.length) void refreshWorkspace().catch(() => {})
+      await box.clear()
+      if (turn.ids.length) void refreshWorkspace().catch(() => {})
       if (res.mode === 'steered') setBots((prev) => prev.map((b) => b.id === botId
         ? { ...b, status: 'working', statusText: '已收到补充要求，调整执行中…' } : b))
       return accepted
     } catch (err) {
-      if (submitted && !/^HTTP 4/.test(String((err as Error).message))) {
+      const message = String((err as Error).message)
+      if (message.includes('stale_run')) {
+        await box.clear()
+        return {ok:false, status:'failed', error:'原任务已结束，草稿已保留'}
+      }
+      if (!submitted) return {ok:false,status:'unknown',error:'上传中断，附件已保留'}
+      if (!/^HTTP 4/.test(message)) {
         return { ok: false, status: 'unknown', error: '发送结果未知，请核对聊天记录后再重试' }
       }
-      return { ok: false, status: 'failed', error: submitted ? '发送失败，草稿已保留' : '上传中断，附件已保留' }
+      return {ok:false, status:'unknown', error:'未确认受理，请核对记录后重试'}
     }
   }
 
@@ -1118,6 +1199,8 @@ export function App() {
 
   const localBots = useRef(new Set<string>())
   const handleSaveBot = async (data: {
+    appearance: Bot['appearance']
+    revision: number
     name: string
     shape: BotShape
     color: string
@@ -1130,6 +1213,7 @@ export function App() {
         try {
           const res = await cloudClient.createBot({
             name: data.name,
+            appearance: data.appearance,
             shape: data.shape,
             color: data.color,
             eye_tilt: 0,
@@ -1152,6 +1236,7 @@ export function App() {
       localBots.current.add(newId)
       const newBot: Bot = {
         id: newId,
+        appearance: data.appearance,
         name: data.name,
         shape: data.shape,
         color: data.color,
@@ -1170,7 +1255,9 @@ export function App() {
     } else if (botEditor?.mode === 'edit') {
       if (cloudConnected) {
         try {
-          await cloudClient.updateBot(botEditor.botId, {
+          const saved = await cloudClient.updateBot(botEditor.botId, {
+            appearance: data.appearance ?? null,
+            expected_revision: data.revision,
             name: data.name,
             shape: data.shape,
             color: data.color,
@@ -1178,8 +1265,9 @@ export function App() {
             auto_review: data.autoReview,
             memory: data.memory,
           })
+          data.revision = Number((saved.bot as Bot & {appearance_revision:number}).appearance_revision)
         } catch {
-          window.alert('保存失败，请检查云端连接后重试')
+          window.alert('保存失败，请检查连接或重新打开编辑器以获取最新外观')
           return
         }
       }
@@ -1189,6 +1277,7 @@ export function App() {
             ? {
                 ...b,
                 name: data.name,
+                appearance: data.appearance, revision: data.revision,
                 shape: data.shape,
                 color: data.color,
                 instructions: data.instructions,
@@ -1241,6 +1330,7 @@ export function App() {
     <div className="flex h-[100dvh] w-full items-center justify-center bg-[#E8E8EC] sm:p-4">
       <div className="relative flex h-full w-full flex-col overflow-hidden bg-[#F5F5F7] sm:h-[min(852px,94dvh)] sm:w-[393px] sm:rounded-[44px] sm:shadow-[0_24px_70px_rgba(0,0,0,0.18)] sm:ring-1 sm:ring-black/10">
         <div className="relative flex-1 overflow-hidden">
+          <div ref={routeSlotRef} className="absolute inset-0 flex flex-col overflow-hidden">
           {route.view === 'home' && (
             <HomeView
               profile={profile}
@@ -1268,6 +1358,9 @@ export function App() {
 
           {route.view === 'bot-chat' && activeBot && (
             <ChatView
+              cropDraft={cropDraft}
+              onCropConsumed={()=>setCropDraft(undefined)}
+              library={libraryFiles}
               key={activeBot.id}
               phoneOnly={!cloudConnected}
               bot={activeBot}
@@ -1305,6 +1398,9 @@ export function App() {
 
           {route.view === 'quick-chat' && activeQuickConv && quickConvAsBot && (
             <ChatView
+              cropDraft={cropDraft}
+              onCropConsumed={()=>setCropDraft(undefined)}
+              library={libraryFiles}
               key={activeQuickConv.id}
               phoneOnly={isLocalChat(activeQuickConv.id) || !cloudConnected}
               localSaveError={isLocalChat(activeQuickConv.id) && saveError}
@@ -1437,6 +1533,7 @@ export function App() {
               onBack={() => setRoute({ view: 'home' })}
             />
           )}
+          </div>
 
           {pending && <div className="absolute inset-0 z-[90] flex items-end bg-black/20" onClick={() => setPending(null)}>
             <div className="max-h-[70%] w-full overflow-y-auto rounded-t-3xl bg-white/95 px-5 pb-10 pt-5 backdrop-blur-xl" onClick={e => e.stopPropagation()}>
@@ -1450,9 +1547,19 @@ export function App() {
           {cloudConnected && <InboundSheet bots={bots} onOpen={openSearchHit}
             onSend={(id, text, files, key) => sendChat(id, 'thread-' + id, text, files, 'computer', key)} />}
           {computerModalBot && (
-            <ComputerSheet
+            <ComputerSheet key={activeQuickConv?.id || computerModalBot.id}
               bot={computerModalBot}
-              threadId={activeQuickConv?.id}
+              threadId={activeQuickConv?.botId === computerModalBot.id || (activeQuickConv && !activeQuickConv.botId && computerModalBot.id==='bot-guide')
+                ? activeQuickConv?.id : undefined}
+              onCrop={file=>{
+                const id=computerModalBot.id
+                const quick=activeQuickConv && (activeQuickConv.botId || 'bot-guide')===id && !isLocalChat(activeQuickConv.id)
+                setCropDraft({thread:quick ? activeQuickConv.id : 'thread-'+id,file})
+                if (voiceCallBot) { call.end(); setVoiceCallBotId(null) }
+                setComputerModal(null)
+                setBotEditor(null)
+                if (!quick && activeBot?.id!==id) handleOpenBot(id)
+              }}
               runId={live?.id}
               initialTakeover={computerModal?.takeover}
               cloudConnected={cloudConnected}

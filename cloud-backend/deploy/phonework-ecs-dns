@@ -1,0 +1,31 @@
+#!/bin/bash
+set -eu
+for n in {1..30}; do
+  if iptables -w -S ts-input 2>/dev/null | grep -q '100.64.0.0/10'; then
+    for dns in 100.100.2.136 100.100.2.138; do
+      for proto in tcp udp; do
+        rule=(-i eth0 -s "$dns" -p "$proto" --sport 53 -m conntrack --ctstate ESTABLISHED -j RETURN)
+        iptables -w -C ts-input "${rule[@]}" 2>/dev/null || iptables -w -I ts-input 1 "${rule[@]}"
+      done
+    done
+    mirror=(-i eth0 -s 100.100.2.148 -p tcp -m multiport --sports 80,443 -m conntrack --ctstate ESTABLISHED -j RETURN)
+    iptables -w -C ts-input "${mirror[@]}" 2>/dev/null || iptables -w -I ts-input 1 "${mirror[@]}"
+    iptables -w -C ts-input -i eth0 -s 100.100.45.106 -p tcp --sport 443 -m conntrack --ctstate ESTABLISHED -j RETURN || iptables -w -I ts-input 1 -i eth0 -s 100.100.45.106 -p tcp --sport 443 -m conntrack --ctstate ESTABLISHED -j RETURN
+    # Only established replies from the metadata endpoint and regional agent endpoints.
+    allow_reply() {
+      local rule=(-i eth0 -s "$1" -p tcp --sport "$2" -m conntrack --ctstate ESTABLISHED -j RETURN)
+      iptables -w -C ts-input "${rule[@]}" 2>/dev/null || iptables -w -I ts-input 1 "${rule[@]}"
+    }
+    allow_reply 100.100.100.200 80
+    for endpoint in cn-hangzhou.axt.aliyun.com:443 aliyun-client-assist-cn-hangzhou.oss-cn-hangzhou-internal.aliyuncs.com:80; do
+      while read -r ip; do
+        if [[ $ip =~ ^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+$ ]]; then
+          allow_reply "$ip" "${endpoint##*:}"
+        fi
+      done < <(timeout 5 getent ahostsv4 "${endpoint%:*}" | awk '{print $1}' | sort -u)
+    done
+    exit 0
+  fi
+  sleep 1
+done
+exit 1

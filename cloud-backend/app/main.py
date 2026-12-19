@@ -29,7 +29,7 @@ from .config import CloudSettings
 from .storage import cleanup, storage_summary
 from .voice_service import synthesize_speech, transcribe_audio, voice_turn, turn_result
 from .workspace import excerpt, preview, tree, workspace_path
-from .db import ApprovalConflict, Database, short_id
+from .db import ProtocolConflict, ApprovalConflict, Database, short_id
 from .desktop_control import DesktopController
 from .dsh_bridge import DshBridge
 from .mcp_hub import McpHub
@@ -91,7 +91,26 @@ class ProfileReq(BaseModel):
     profile_subtitle: str | None = None
 
 
+class Appearance(BaseModel):
+    model_config = {"extra": "forbid"}
+    version: Literal[1] = 1
+    family: Literal["ocean", "openbot"]
+    avatar_id: Literal["mini","ray","star","shell","tako","jelly","dolphin","turtle","puffer","seahorse",
+                       "seal","crab","whale-shark","clownfish","squid","penguin","bunny","cat","cloud","ghost","rocket"]
+    body_color: str = Field(pattern=r"^#[a-fA-F0-9]{6}$")
+    eye_color: str = Field(pattern=r"^#[a-fA-F0-9]{6}$")
+    auto_eyes: bool = True
+    expression: Literal["plain","happy","calm"] = "plain"
+    energy: float = Field(default=0.8, ge=0, le=1)
+    follow: bool = False
+
+    def model_post_init(self, context):
+        if (self.family == "openbot") != (self.avatar_id in {"bunny","cat","cloud","ghost","rocket"}):
+            raise ValueError("avatar_family")
+
+
 class BotOptions(BaseModel):
+    appearance: Appearance | None = None
     memory: list[str] | None = None
     connected_apps: list[str] | None = None
     default_project_id: str | None = None
@@ -108,6 +127,7 @@ class BotCreateReq(BotOptions):
 
 
 class BotUpdateReq(BotOptions):
+    expected_revision: int | None = Field(default=None, ge=0)
     name: str | None = None
     shape: str | None = None
     color: str | None = None
@@ -197,6 +217,8 @@ class VoiceTurnReq(BaseModel):
 
 
 class MessageSendReq(BaseModel):
+    intent: Literal["", "steer"] = ""
+    expected_run_id: str | None = None
     text: str
     client_message_id: str | None = Field(default=None, min_length=1, max_length=128)
     attachments: list[str] = []
@@ -271,6 +293,7 @@ class MemoryCreateReq(BaseModel):
 class ConfigUpdateReq(BaseModel):
     ask_before_sensitive: bool | None = None
     notify_important_only: bool | None = None
+    briefing_quiet: bool | None = None
     base_url: str | None = None
     model: str | None = None
     vision_model: str | None = None
@@ -305,8 +328,13 @@ class McpToggleReq(BaseModel):
 
 
 def create_app(settings: CloudSettings | None = None) -> FastAPI:
+    private = os.getenv("GROKBOT_PRIVATE") == "1"
     cfg = settings or CloudSettings.from_env()
     with exclusive(cfg.data_dir):
+        marker = Path(__file__).resolve().parents[1] / "snapshot-before-start"
+        if private and settings is None and marker.is_file() and not os.environ.get("PYTEST_CURRENT_TEST"):
+            from .maintenance import release_snapshot
+            release_snapshot(cfg.data_dir, cfg.workspace_dir, marker.read_text().strip())
         container = AppContainer(cfg)
 
     @asynccontextmanager
@@ -321,13 +349,13 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
         with contextlib.suppress(OSError, ValueError):
             await asyncio.to_thread(skills.sync)
         await asyncio.to_thread(container.db.reindex_all)
-        if not os.environ.get("PYTEST_CURRENT_TEST"):
+        if not private and not os.environ.get("PYTEST_CURRENT_TEST"):
             status = await asyncio.to_thread(container.tunnel.status)
             print("Pair (LAN, 5 min):", status["lan_pairing_code"], flush=True)
         container.scheduler.start()
         warmup_task = asyncio.create_task(container.mcp_hub.warmup_enabled())
         tunnel_boot_task: asyncio.Task[Any] | None = None
-        if os.environ.get("GROKBOT_AUTO_TUNNEL", "").lower() in ("1", "true", "yes"):
+        if not private and os.environ.get("GROKBOT_AUTO_TUNNEL", "").lower() in ("1", "true", "yes"):
             async def _auto_tunnel():
                 res = await container.tunnel.start_cloudflare_tunnel(wait_timeout=30.0)
                 if res.get("ok"):
@@ -362,11 +390,19 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=["https://localhost", "http://localhost", "capacitor://localhost"] if private else ["*"],
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.exception_handler(ProtocolConflict)
+    async def conflict(request, exc):
+        from fastapi.responses import JSONResponse
+        return JSONResponse({"detail": str(exc)}, status_code=409)
+
+    def binding(token):
+        return hashlib.sha256(token.encode()).hexdigest()[:32]
 
     sockets = weakref.WeakKeyDictionary()
 
@@ -390,16 +426,30 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
         container.db.register_device(token, device)
         return {"token": token}
 
+    @app.get("/api/devices")
+    async def devices(current: str = Depends(check_auth)):
+        return {"current": binding(current), "devices": container.db.devices()}
+
+    @app.delete("/api/devices/{key}")
+    async def revoke(key: str, current: str = Depends(check_auth)):
+        if key == binding(current) or not container.db.revoke_device(key):
+            raise HTTPException(409, "invalid_device")
+        await disconnect_revoked()
+        return {"ok": True}
+
     @app.post("/api/devices/reset")
     async def reset_devices(current: str = Depends(check_auth)):
         container.tunnel.reset_codes()
         container.db.reset_devices(current)
+        await disconnect_revoked()
+        return {"ok": True}
+
+    async def disconnect_revoked():
         for socket, credential in list(sockets.items()):
             if not valid(credential):
                 container.phone_bridge.unregister(socket)
                 with contextlib.suppress(RuntimeError, WebSocketDisconnect):
                     await socket.close(code=4401)
-        return {"ok": True}
 
     @app.get("/api/attention", dependencies=[Depends(check_auth)])
     def attention():
@@ -417,21 +467,34 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
         from .diagnostics import run_checks
         return await run_checks(container)
 
+    if private and os.getenv("GROKBOT_DESKTOP") == "1":
+        @app.get("/api/motion/{name}")
+        def motion(name: str):
+            path = Path(__file__).resolve().parents[2] / "desktop" / "motion" / name
+            if name not in {"open-bot.js", "spec.js", "player.js"} or not path.is_file():
+                raise HTTPException(404)
+            data = path.read_bytes().replace(b"canvas.clientWidth * devicePixelRatio",
+                                             b"canvas.clientWidth * Math.min(2,devicePixelRatio)")
+            return Response(data, media_type="application/javascript", headers={"Cache-Control": "private,max-age=86400"})
+
     @app.get("/api/health", dependencies=[Depends(check_auth)])
     async def health():
         llm = container.planner.current_config()
+        dsh = container.dsh_bridge.status()
         servers = container.mcp_hub.list_servers()
         enabled_mcp = [s for s in servers if s["enabled"]]
         return {
             "ok": True,
             "service": "grokbot-cloud-computer",
+            "snapshot_verified": bool(private and marker.is_file() and
+                (cfg.data_dir.parent / "backups" / marker.read_text().strip() / "verified.json").is_file()),
             "has_api_key": bool(llm["api_key"]),
             "model": llm["model"],
             "vision_model": llm["vision_model"],
             "browser_engine": container.db.get_setting("browser_engine", "browser_use"),
             "browser_use_available": container.browser_use.is_available(),
-            "agent_engine": container.db.get_setting("agent_engine", "native_mcp"),
-            "dsh": container.dsh_bridge.status(),
+            **container.runner.engine_config(dsh),
+            "dsh": dsh,
             "tunnel": container.tunnel.status(pairing=False),
             "mcp_enabled_count": len(enabled_mcp),
             "mcp_tools_count": sum(s["tool_count"] for s in enabled_mcp),
@@ -467,8 +530,11 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
         return cleanup(cfg, container.db)
 
     def policies():
-        return {key: container.db.get_setting(key, "true") == "true"
-                for key in ("ask_before_sensitive", "notify_important_only")}
+        return {
+            "ask_before_sensitive": container.db.get_setting("ask_before_sensitive", "true") == "true",
+            "notify_important_only": container.db.get_setting("notify_important_only", "true") == "true",
+            "briefing_quiet": container.db.get_setting("briefing_quiet", "false") == "true",
+        }
 
     @app.get("/api/bootstrap", dependencies=[Depends(check_auth)])
     async def bootstrap(view: str = "full"):
@@ -478,10 +544,10 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
                 ctx = container.runner.active_run_for_thread(run["thread_id"])
                 run["partial"] = ctx.partial[-1000:] if ctx else ""
             ids = {t["bot_id"]: t["id"] for t in result["threads"] if t["kind"] == "bot"}
-            keys = ("id", "name", "shape", "color", "eye_tilt", "status", "status_text", "updated_at", "is_primary")
+            keys = ("id", "name", "shape", "color", "eye_tilt", "status", "status_text", "updated_at", "is_primary", "appearance", "appearance_revision")
             bots = [{**{k: b.get(k) for k in keys}, "thread_id": ids.get(b["id"])}
                     for b in container.db.list_bots()]
-            return {**result, "bots": bots, "profile": get_profile()}
+            return {**result, "workstation_id": container.db.get_setting("workstation_id"), "bots": bots, "profile": get_profile()}
         storage = await asyncio.to_thread(get_storage)
         seq = container.db.last_event_seq()
         active_runs = container.db.active_runs()
@@ -503,6 +569,7 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
         llm = container.planner.current_config()
         return {
             "bots": bots,
+            "workstation_id": container.db.get_setting("workstation_id"),
             "storage": storage,
             "profile": get_profile(),
             "messages_by_bot": messages_by_bot,
@@ -526,8 +593,7 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
                 "shell_approval": container.db.get_setting("shell_approval", str(cfg.shell_approval_default).lower()) == "true",
                 "browser_engine": container.db.get_setting("browser_engine", "browser_use"),
                 "browser_use_available": container.browser_use.is_available(),
-                "agent_engine": container.db.get_setting("agent_engine", "native_mcp"),
-                "dsh_installed": container.dsh_bridge.status()["installed"],
+                **container.runner.engine_config(),
                 "email_status": _email_status(container.db),
                 "email_configured": _email_status(container.db) != "unconfigured",
             },
@@ -547,8 +613,7 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
             "shell_approval": container.db.get_setting("shell_approval", str(cfg.shell_approval_default).lower()) == "true",
             "browser_engine": container.db.get_setting("browser_engine", "browser_use"),
             "browser_use_available": container.browser_use.is_available(),
-            "agent_engine": container.db.get_setting("agent_engine", "native_mcp"),
-            "dsh_installed": container.dsh_bridge.status()["installed"],
+            **container.runner.engine_config(),
             "tunnel": container.tunnel.status(pairing=False),
             "imap_host": container.db.get_setting("imap_host", ""),
             "smtp_host": container.db.get_setting("smtp_host", ""),
@@ -604,6 +669,16 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
 
     @app.post("/api/bots", dependencies=[Depends(check_auth)])
     async def create_bot(req: BotCreateReq):
+        # Legacy desktop replays creation without a client nonce. Do not silently
+        # attach subsequent messages to an unrelated partner with the same name.
+        if any(
+            b["name"].strip() == req.name.strip() and b["shape"] == req.shape
+            and b["color"].lower() == req.color.lower()
+            and b["system_prompt"].strip() == req.system_prompt.strip()
+            and (not req.appearance or req.appearance.model_dump() == b["appearance"])
+            for b in container.db.list_bots()
+        ):
+            raise HTTPException(409, "相同配置的伙伴已存在，请打开已有伙伴或更改名称")
         bot = container.db.create_bot(**req.model_dump())
         bot["thread_id"] = f"thread-{bot['id']}"
         return {"bot": bot_details(bot)}
@@ -613,6 +688,7 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
         bot = container.db.update_bot(bot_id, **req.model_dump(exclude_unset=True))
         if not bot:
             raise HTTPException(status_code=404, detail="Bot not found")
+        container.event_bus.publish("*", "bot.updated", {"bot_id": bot_id, "revision": bot["appearance_revision"]})
         return {"bot": bot_details(bot)}
 
     @app.delete("/api/bots/{bot_id}", dependencies=[Depends(check_auth)])
@@ -683,16 +759,31 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(404, str(exc)) from exc
 
-    @app.post("/api/threads/{thread_id}/messages", dependencies=[Depends(check_auth)])
-    async def send_message(thread_id: str, req: MessageSendReq):
+    @app.get("/api/threads/{thread_id}/receipts/{nonce}", dependencies=[Depends(check_auth)])
+    async def receipt(thread_id: str, nonce: str):
+        return container.db.receipt(thread_id, nonce)
+
+    @app.post("/api/threads/{thread_id}/messages")
+    async def send_message(thread_id: str, req: MessageSendReq, current: str = Depends(check_auth)):
+        source = binding(current)
+        target = source if container.db.device_for(current) else ""
+        return await submit(thread_id, req, source, target)
+
+    async def submit(thread_id, req, source, target):
         th = container.db.get_thread(thread_id)
         if not th:
-            if thread_id.startswith("thread-"):
+            if thread_id.startswith("thread-") and container.db.get_bot(thread_id[7:]):
                 bot_id = thread_id[len("thread-") :]
                 th = container.db.ensure_bot_thread(bot_id)
             else:
                 raise HTTPException(status_code=404, detail="Thread not found")
+        for aid in req.attachments:
+            art = container.db.get_artifact(aid)
+            if not art or (art["thread_id"] and art["thread_id"] != thread_id
+                           and not (art["project_id"] and art["project_id"] == th["project_id"])):
+                raise HTTPException(404, "unknown_attachment")
         res = await container.runner.submit_user_message(
+            source=source, target=target, intent=req.intent, expected_run_id=req.expected_run_id,
             thread_id=th["id"],
             bot_id=th["bot_id"],
             text=req.text,
@@ -796,11 +887,15 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
     async def computer_capture_qr(req: CaptureQrReq):
         browser = container.browser.for_bot(req.bot_id)
         cap = await browser.capture_qr_png(bypass_agent_lock=True)
+        tid = req.thread_id.strip() or f"thread-{req.bot_id}"
+        previous = container.runner.tools.recent_qr(tid, cap["png_bytes"])
+        if previous:
+            return {"ok": True, "artifact": previous["meta"]["attachments"][0], "already_delivered": True,
+                    "cropped": bool(cap.get("cropped")), "note": "同一张图已在聊天中", "message": previous}
         fname = short_id("qr") + ".png"
         out_path = container.runner.tools._safe_workspace_path(f"artifacts/{fname}")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(cap["png_bytes"])
-        tid = req.thread_id.strip() or f"thread-{req.bot_id}"
         art = container.runner.tools.register_artifact(out_path, thread_id=tid, bot_id=req.bot_id)
         msg = container.db.add_message(
             thread_id=tid,
@@ -1045,8 +1140,10 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
             raise HTTPException(409, "文件已登记")
         return {"artifact": container.runner.tools.register_artifact(path, None, None, req.project_id)}
 
-    @app.post("/api/uploads", dependencies=[Depends(check_auth)])
+    @app.post("/api/uploads")
     async def upload_file(
+        current: str = Depends(check_auth),
+        upload_id: str | None = Query(default=None, min_length=1, max_length=160),
         file: UploadFile = File(...),
         thread_id: str | None = Query(default=None),
         bot_id: str | None = Query(default=None),
@@ -1059,7 +1156,7 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
         project_id = project_id or linked
         folder = project_or_404(project_id)["workspace_dir"] if project_id else "uploads"
         raw_name = Path(file.filename or "upload.bin").name
-        unique_name = f"{secrets.token_hex(4)}_{raw_name}"
+        unique_name = f"{secrets.token_hex(16)}_{raw_name}"
         dst = checked_path(f"{folder}/{unique_name}")
         dst.parent.mkdir(parents=True, exist_ok=True)
         maximum = int(os.environ.get("GROKBOT_UPLOAD_MAX_MB", "100")) * 1024**2
@@ -1090,18 +1187,21 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
         rel = dst.relative_to(cfg.workspace_dir.resolve()).as_posix()
         ext = dst.suffix.lower()
         kind = "image" if mime.startswith("image/") else ("spreadsheet" if ext in (".xlsx", ".xls", ".csv") else "doc")
-        art = container.db.create_artifact(
-            name=raw_name,
-            project_id=project_id,
-            excerpt=await asyncio.to_thread(excerpt, dst),
-            rel_path=rel,
-            mime_type=mime,
-            size_bytes=size,
-            sha256=sha,
-            kind=kind,
-            thread_id=thread_id,
-            bot_id=bot_id,
-        )
+        fingerprint = hashlib.sha256(json.dumps([sha, raw_name, thread_id, bot_id, project_id, mime]).encode()).hexdigest()
+        try:
+            art = container.db.create_artifact(
+                upload=(binding(current), upload_id, fingerprint) if upload_id else None,
+                name=raw_name,
+                project_id=project_id,
+                excerpt=await asyncio.to_thread(excerpt, dst),
+                rel_path=rel, mime_type=mime, size_bytes=size, sha256=sha,
+                kind=kind, thread_id=thread_id, bot_id=bot_id,
+            )
+        except BaseException:
+            dst.unlink(missing_ok=True)
+            raise
+        if art["rel_path"] != rel:
+            dst.unlink(missing_ok=True)
         return art
 
     @app.get("/api/uploads/{artifact_id}", dependencies=[Depends(check_auth)])
@@ -1342,11 +1442,18 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
         return await container.dsh_bridge.install_local(timeout_sec=180.0)
 
     @app.get("/api/tunnel/status", dependencies=[Depends(check_auth)])
-    async def tunnel_status():
+    async def tunnel_status(current: str = Depends(check_auth)):
+        if private:
+            origin = os.environ.get("GROKBOT_ORIGIN", "")
+            if current != container.tunnel.active_token or not origin.startswith("https://"):
+                raise HTTPException(403, "请通过管理通道签发")
+            return {"pairing_code": container.tunnel.issue(origin)}
         return container.tunnel.status()
 
     @app.post("/api/tunnel/start", dependencies=[Depends(check_auth)])
     async def tunnel_start():
+        if private:
+            raise HTTPException(403, "private_only")
         return await container.tunnel.start_cloudflare_tunnel(wait_timeout=30.0)
 
     @app.post("/api/tunnel/stop", dependencies=[Depends(check_auth)])
@@ -1381,26 +1488,36 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
             return
 
         sockets[websocket] = credential
+        await serve_control(websocket, thread_id, bot_id, takeover, target, lambda: valid(credential))
+
+    async def serve_control(websocket, thread_id, bot_id, takeover, target, authorized, desktop=None):
+        from .zivora_compat import desktop_input
         await websocket.accept()
         thread = container.db.get_thread(thread_id) if thread_id else None
         selected = bot_id or (thread and thread["bot_id"]) or "bot-guide"
-        if not container.db.get_bot(selected) or (thread and thread["bot_id"] != selected):
+        if (thread_id and not thread) or not container.db.get_bot(selected) or (thread and thread["bot_id"] != selected):
             await websocket.close(code=4404)
             return
         browser = container.browser.for_bot(selected)
         owner_id = short_id("ctl")
         claimed = False
-        cur_target = "desktop" if target == "desktop" else "browser"
+        cur_target = "desktop" if not private and target == "desktop" else "browser"
         quality_mode = "smooth"  # "smooth" (1280px, q=62) | "hd" (1600px, q=82)
         last_input_at = time.monotonic()
         last_frame_hash = ""
+        frame_id = None
+        frame_version = None
         force_frame_event = asyncio.Event()
         force_frame_event.set()
 
         async def push_frames():
-            nonlocal last_frame_hash
+            nonlocal last_frame_hash, frame_id, frame_version
+            next_capture = 0.0
             while True:
                 try:
+                    # Coalesce control bursts without dropping the final forced frame.
+                    await asyncio.sleep(max(0, next_capture - time.monotonic()))
+                    next_capture = time.monotonic() + 0.20
                     max_w = 1600 if quality_mode == "hd" else 1180
                     jpeg_q = 80 if quality_mode == "hd" else 60
                     forced = force_frame_event.is_set()
@@ -1424,11 +1541,21 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
                             await websocket.send_bytes(raw)
                     else:
                         raw = await browser.capture_frame(fmt="jpeg", quality=jpeg_q)
-                        fhash = hashlib.md5(raw[:4096] + raw[-4096:]).hexdigest()
+                        fhash = hashlib.sha256(raw).hexdigest()
                         if forced or fhash != last_frame_hash:
                             last_frame_hash = fhash
                             meta = browser.status_summary()
-                            await websocket.send_json({"type": "frame_meta", "target": "browser", **meta, "claimed": claimed})
+                            if not authorized():
+                                return
+                            meta.pop("cdp_url",None)
+                            if desktop:
+                                frame_id, frame_version = short_id("frame"), browser.handoff.version
+                                await websocket.send_json({"type":"frame","frame_id":frame_id,
+                                    "coord_width":browser.VIEWPORT_W,"coord_height":browser.VIEWPORT_H,
+                                    "title":meta["title"],"url":meta["url"].split("?")[0].split("#")[0],
+                                    "claimed":claimed,"state_version":frame_version})
+                            else:
+                                await websocket.send_json({"type": "frame_meta", "target": "browser", **meta, "claimed": claimed})
                             await websocket.send_bytes(raw)
                 except asyncio.CancelledError:
                     raise
@@ -1438,7 +1565,7 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
 
                 # Adaptive ToDesk-style FPS: fast burst during active touch/mouse, low FPS when idle!
                 since_input = time.monotonic() - last_input_at
-                interval = 0.06 if (cur_target == "desktop" and since_input < 2.5) else (0.12 if since_input < 2.5 else (0.35 if claimed else 0.75))
+                interval = 0.25 if since_input < 2.5 else (0.65 if claimed else 1.5)
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(force_frame_event.wait(), timeout=interval)
 
@@ -1453,8 +1580,31 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
         frame_task = asyncio.create_task(push_frames())
         try:
             while True:
-                msg = await websocket.receive_json()
+                try:
+                    msg = await asyncio.wait_for(websocket.receive_json(), 1) if desktop else await websocket.receive_json()
+                except asyncio.TimeoutError:
+                    if authorized():
+                        continue
+                    await websocket.close(code=4401)
+                    break
+                if not authorized():
+                    await websocket.close(code=4401)
+                    break
                 mtype = msg.get("type")
+                if desktop:
+                    if mtype not in {"ping","input","done","release"}:
+                        await websocket.send_json({"type":"error","message":"不支持此操作"})
+                        continue
+                    if mtype == "input":
+                        try:
+                            if not claimed or not frame_id or msg.get("frame_id") != frame_id or frame_version != browser.handoff.version:
+                                raise ValueError("请重新查看画面并接管")
+                            msg = desktop_input(msg, browser.VIEWPORT_W, browser.VIEWPORT_H)
+                        except (TypeError, ValueError) as exc:
+                            await websocket.send_json({"type":"error","message":str(exc)})
+                            continue
+                    elif mtype == "done":
+                        msg = {"thread_id":thread_id,"run_id":desktop[0]}
 
                 if mtype == "ping":
                     await websocket.send_json({"type": "pong", "ts": msg.get("ts")})
@@ -1472,7 +1622,7 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
 
                 elif mtype == "switch_target":
                     recording_trace = None
-                    nxt = "desktop" if msg.get("target") == "desktop" else "browser"
+                    nxt = "desktop" if not private and msg.get("target") == "desktop" else "browser"
                     if nxt != cur_target:
                         cur_target = nxt
                         last_frame_hash = ""
@@ -1502,11 +1652,16 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
                         browser.handoff.release_human(owner_id)
                         claimed = False
                     error = None
-                    if explicit:
+                    if explicit and (not desktop or desktop[1]):
                         if thread_id and msg.get("thread_id") == thread_id:
                             error = await container.runner.verify_handback(thread_id, msg.get("run_id"))
                         elif msg.get("run_id"):
                             error = "交还的对话不匹配"
+                    if desktop:
+                        handed = explicit and desktop[1] and not error
+                        await websocket.send_json({"type":"handed_back" if handed else "error" if error else "released",
+                                                   "message":error or ""})
+                        break
                     await websocket.send_json({"type": "released", "done": explicit and not error,
                                                "error": error, "state_version": browser.handoff.version})
 
@@ -1527,7 +1682,7 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
                             if len(recording_trace) >= 200:
                                 await websocket.send_json({"type": "record_stopped", "trace": recording_trace})
                                 recording_trace = None
-                    await websocket.send_json({"type": "input_ack", **res})
+                    await websocket.send_json({"type": "input_ack", **({"ok":bool(res.get("ok"))} if desktop else res)})
                     force_frame_event.set()
         except WebSocketDisconnect:
             pass
@@ -1560,6 +1715,7 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
             if not valid(credential) or container.db.device_for(credential) not in (None, hello["device_id"]):
                 await websocket.close(code=4401)
                 return
+            hello["binding"] = binding(credential) if container.db.device_for(credential) else "legacy:" + hello["device_id"]
             container.phone_bridge.register(websocket, hello)
             if hello["platform"] == "android":
                 await container.phone_bridge.replay(websocket)
@@ -1578,6 +1734,14 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
             container.phone_bridge.unregister(websocket)
 
     # Optional same-origin static frontend serving (when dist/ exists)
+    if os.getenv("GROKBOT_DESKTOP") == "1":
+        from .zivora_compat import mount
+        mount(app, container, check_auth=check_auth, binding=binding, submit=submit, upload=upload_file,
+              download=download_artifact, control=serve_control, create_thread=create_thread, create_bot=create_bot,
+              patch_bot=patch_bot, resolve=resolve_approval, skills=list_skills, servers=list_mcp_servers,
+              models=dict(create=BotCreateReq,edit=BotUpdateReq,thread=ThreadCreateReq,
+                          message=MessageSendReq,approval=ApprovalResolveReq))
+
     if cfg.web_dist_dir and cfg.web_dist_dir.is_dir():
         assets_dir = cfg.web_dist_dir / "assets"
         if assets_dir.is_dir():

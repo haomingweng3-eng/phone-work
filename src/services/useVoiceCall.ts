@@ -5,7 +5,7 @@ export function useVoiceCall(botId?: string, conversationId?: string) {
   const session = useRef<VoiceSession | null>(null)
   const [muted, setMuted] = useState(false)
   const [seconds, setSeconds] = useState(0)
-  const [phase, setPhase] = useState<Phase>('listening')
+  const [phase, setPhase] = useState<Phase>('paused')
   const [caption, setCaption] = useState('')
 
   useEffect(() => {

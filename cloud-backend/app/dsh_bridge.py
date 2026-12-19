@@ -48,15 +48,28 @@ class DshBridge:
             return global_dsh, [], "global"
         return "", [], "not_installed"
 
+    def _sdk_command(self) -> tuple[str, list[str], str]:
+        exe, args, source = self._find_dsh_command()
+        # A stale npm shim alone is not a usable installation. Avoid cmd.exe on Windows.
+        if exe.lower().endswith(".cmd"):
+            cli = Path(exe).parent.parent / "@deepseek-ai/dsh/lib/bin.js"
+            if not cli.is_file():
+                cli = Path(exe).parent / "node_modules/@deepseek-ai/dsh/lib/bin.js"
+            node = shutil.which("node")
+            if not cli.is_file() or not node:
+                return "", [], "not_installed"
+            return node, [str(cli)], source
+        return exe, args, source
+
     def status(self) -> dict[str, Any]:
-        exe, _, source = self._find_dsh_command()
+        exe, args, source = self._sdk_command()
         node_exe = shutil.which("node") or ""
         npx_exe = shutil.which("npx.cmd") or shutil.which("npx") or ""
         return {
             "installed": bool(exe),
             "mode": "sdk-minimal",
             "source": source,
-            "executable": exe,
+            "executable": args[0] if args else exe,
             "node_available": bool(node_exe),
             "npx_available": bool(npx_exe),
             "dsh_home": str(self.dsh_home),
@@ -67,7 +80,7 @@ class DshBridge:
         """Installs `@deepseek-ai/dsh` into isolated `cloud-backend/dsh-runtime/`."""
         npm_exe = shutil.which("npm.cmd") or shutil.which("npm")
         if not npm_exe:
-            return {"ok": False, "error": "未检测到 npm（请先安装 Node.js v20+）"}
+            return {"ok": False, "error": "未检测到 npm（请先安装 Node.js v24.9+）"}
         self.dsh_runtime_dir.mkdir(parents=True, exist_ok=True)
         pkg_json = self.dsh_runtime_dir / "package.json"
         if not pkg_json.is_file():
@@ -108,25 +121,21 @@ class DshBridge:
                 last_err = str(exc)
         return {"ok": False, "elapsed_sec": round(time.perf_counter() - t0, 1), "status": self.status(), "error": last_err}
 
+    def supports_images(self, model_override: str = "") -> bool:
+        cfg = self.planner.current_config()
+        return bool(cfg["vision_model"] and cfg["vision_model"] == (model_override or cfg["model"]))
+
     def session(self, run_id: str, cancel: asyncio.Event, model_override: str = "") -> DshSession:
-        exe, args, _ = self._find_dsh_command()
+        exe, args, _ = self._sdk_command()
         if not exe:
             raise PlannerError("dsh_missing", "请先在电脑端安装 DSH，或切回 MCP+browser-use。", "needs_setup")
-        # Avoid cmd.exe interpreting arguments on Windows.
-        if exe.lower().endswith(".cmd"):
-            cli = Path(exe).parent.parent / "@deepseek-ai/dsh/lib/bin.js"
-            if not cli.is_file():
-                cli = Path(exe).parent / "node_modules/@deepseek-ai/dsh/lib/bin.js"
-            if not cli.is_file() or not shutil.which("node"):
-                raise PlannerError("dsh_missing", "找不到 DSH 的 Node 入口，请重新安装。", "needs_setup")
-            exe, args = shutil.which("node"), [str(cli)]
         cfg = self.planner.current_config()
         if not cfg.get("api_key"):
             raise PlannerError("missing_api_key", "请先配置云端大模型 API Key。", "needs_setup")
         return DshSession(self.dsh_home, [exe, *args], cfg, model_override or cfg["model"], run_id, cancel)
 
 
-def sdk_patch(base_url: str, model: str) -> list[dict]:
+def sdk_patch(base_url: str, model: str, *, vision: bool = False) -> list[dict]:
     """A minimal SDK peer with no direct shell, filesystem or external MCP execution."""
     disabled = ("tool-fs", "tool-working-directory", "persistent-bash", "persistent-pwsh",
                 "terminal-bash", "terminal-pwsh", "llm-deepseek")
@@ -136,6 +145,8 @@ def sdk_patch(base_url: str, model: str) -> list[dict]:
         "compat": {"supportsDeveloperRole": False, "supportsStore": False, "maxTokensField": "max_tokens"},
         "models": [{"id": model, "name": model, "contextWindow": 128000, "maxTokens": 8192}],
     }
+    if vision:
+        provider["models"][0]["input"] = ["text", "image"]
     # Bailian enables thinking by default for these models. Keep tool turns short.
     if "dashscope" in base_url.lower() and model.lower().startswith(("deepseek-v4", "deepseek-v3.2", "qwen3")):
         provider["compat"]["thinkingFormat"] = "qwen"
@@ -149,7 +160,7 @@ def sdk_patch(base_url: str, model: str) -> list[dict]:
             {"id": "llm-pi-ai", "name": "@deepseek-ai/dsh-llm-pi-ai",
              "config": {"providers": {"grokbot-llm": provider}}},
             {"id": "phonework", "name": Path(__file__).with_name("dsh_tools.mjs").resolve().as_posix(),
-             "inject": ["tools"]},
+             "inject": ["tools", "attachments"]},
         ]},
     ]
 
@@ -162,6 +173,7 @@ class DshSession:
         self.command = command
         self.cfg = cfg
         self.model = model
+        self.native_vision = bool(model and model == cfg.get("vision_model"))
         self.run_id = run_id
         self.cancel = cancel
         self.temp = None
@@ -207,7 +219,8 @@ class DshSession:
         self.temp = tempfile.TemporaryDirectory(dir=self.home, ignore_cleanup_errors=True)
         folder = Path(self.temp.name)
         patch = folder / "workstation.patch.yml"
-        patch.write_text(json.dumps(sdk_patch(self.cfg["base_url"], self.model), ensure_ascii=False), encoding="utf8")
+        patch.write_text(json.dumps(sdk_patch(self.cfg["base_url"], self.model, vision=self.native_vision),
+                                    ensure_ascii=False), encoding="utf8")
         env = {k: v for k, v in os.environ.items() if k.upper() in {
             "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE",
             "HOME", "LOCALAPPDATA", "APPDATA", "LANG", "NODE_EXTRA_CA_CERTS", "HTTPS_PROXY", "NO_PROXY"}}
@@ -234,8 +247,11 @@ class DshSession:
                     raise PlannerError("dsh_protocol", "DSH SDK 握手失败。")
                 break
 
-    async def next_step(self, messages, tools):
-        task = asyncio.create_task(self._exchange(messages, tools))
+    async def next_step(self, messages, tools, *, images=()):
+        if images and not self.native_vision:
+            raise PlannerError("dsh_unsupported", "当前模型未启用原生视觉，请核对视觉模型配置。")
+        blocks = [{"type":"image","mimeType":"image/jpeg","data":jpeg} for jpeg in images]
+        task = asyncio.create_task(self._exchange(messages, tools, blocks))
         stop = asyncio.create_task(self.cancel.wait())
         try:
             done, _ = await asyncio.wait({task, stop}, timeout=150, return_when=asyncio.FIRST_COMPLETED)
@@ -249,7 +265,7 @@ class DshSession:
                 pending.cancel()
             await asyncio.gather(task, stop, return_exceptions=True)
 
-    async def _exchange(self, messages, tools):
+    async def _exchange(self, messages, tools, images):
         first = self.proc is None
         if first:
             await self._start(messages[0]["content"])
@@ -281,11 +297,12 @@ class DshSession:
             result = next(m["content"] for m in additions if m.get("tool_call_id") == self.pending)
             if prompt:
                 result += "\n工作站补充要求\n" + prompt
-            await self._send("phonework.result", {"id": self.pending, "text": result})
+            # A screenshot belongs to the pending tool, not a new session/prompt.
+            await self._send("phonework.result", {"id": self.pending, "text": result, "images": images})
             self.pending = None
         else:
             await self._send("session/prompt", {"sessionId": self.run_id,
-                             "contentBlocks": [{"type": "text", "text": prompt}]}, request=True)
+                             "contentBlocks": [{"type": "text", "text": prompt}, *images]}, request=True)
 
         answer = ""
         stats = {"model_used": self.model, "prompt_tokens": 0, "completion_tokens": 0}

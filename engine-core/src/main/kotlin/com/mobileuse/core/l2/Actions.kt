@@ -11,7 +11,7 @@ class ActionError(message: String) : Exception(message)
  * 报错的说法照 jsonschema 的英文写（写进「已经做过的步骤」给模型看），逐句对照只比合法不合法和换算好的动作。
  */
 object Actions {
-    val ACTIONS = listOf("click", "long_press", "type", "scroll", "set_value", "back", "home", "open_app", "wait", "done", "handback", "skill")
+    val ACTIONS = listOf("click", "long_press", "type", "scroll", "set_value", "set_alarm", "back", "home", "open_app", "wait", "done", "handback", "skill")
     val DIRECTIONS = listOf("up", "down", "left", "right")
     val REASONS = listOf("payment", "verification", "permission", "login", "financial_app", "app_disallowed", "risk_warning", "irreversible",
         "stuck", "other")
@@ -91,6 +91,7 @@ object Actions {
             throw ActionError("action 应为 ${ACTIONS.joinToString(" / ")} 之一，实际是 ${r(name)}")
         }
         val p = mutableListOf<String>()
+        checkString(o, "memo", p)
         when (name) {
             "click", "long_press" -> {
                 oneTarget(o, p); checkElement(o, p); checkPoint(o, p); checkString(o, "text", p)
@@ -110,6 +111,20 @@ object Actions {
                 if ("value" in o) {
                     if (v !is String) p.add(typeErr(v, "string")) else if (!DIGIT.matcher(v).find()) p.add("${r(v)} does not match '\\\\d'")
                 }
+            }
+            "set_alarm" -> {
+                required(o, listOf("hour", "minute"), p)
+                if ("hour" in o) {
+                    val hv = o["hour"]
+                    if (!isInt(hv) || hv is Boolean) p.add(typeErr(hv, "integer"))
+                    else if (num(hv) < 0 || num(hv) > 23) p.add("hour 应在 0..23 之间")
+                }
+                if ("minute" in o) {
+                    val mv = o["minute"]
+                    if (!isInt(mv) || mv is Boolean) p.add(typeErr(mv, "integer"))
+                    else if (num(mv) < 0 || num(mv) > 59) p.add("minute 应在 0..59 之间")
+                }
+                checkString(o, "label", p)
             }
             "open_app" -> {
                 required(o, listOf("app"), p); checkString(o, "app", p, minLength = 1)
@@ -149,6 +164,14 @@ object Actions {
      */
     fun normalize(o: Map<String, Any?>): Map<String, Any?> {
         val a = o["action"]
+        if (a == "set_alarm") {
+            val copy = LinkedHashMap(o)
+            for (k in listOf("hour", "minute", "year", "month", "day")) {
+                val v = copy[k]
+                if (v is String) v.trim().toIntOrNull()?.let { copy[k] = it }
+            }
+            return copy
+        }
         if (a == "set_value" && isNum(o["value"]) && o["value"] !is Boolean) return LinkedHashMap(o).also { it["value"] = pyIntStr(o["value"]) }
         if ((a == "click" || a == "long_press") && isNum(o["text"]) && o["text"] !is Boolean) {
             return LinkedHashMap(o).also { it["text"] = pyIntStr(o["text"]) }

@@ -68,6 +68,7 @@ export const VoiceCallOverlay: React.FC<VoiceCallOverlayProps> = ({
             style={{ backgroundColor: bot.color }}
           />
           <BotAvatar
+            appearance={bot.appearance} motion={muted || phase === 'paused' ? 'sleep' : phase === 'listening' ? 'listening' : phase === 'speaking' ? 'working' : 'thinking'}
             shape={bot.shape}
             color={bot.color}
             size={112}

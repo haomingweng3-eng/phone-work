@@ -10,10 +10,12 @@ Execution priority (speed + reliability):
 """
 from __future__ import annotations
 
+import ast
 import asyncio
 from .codeact_bridge import read_bridge
 from .orchestration import save_plan, search_tools
 import hashlib
+import time
 import imaplib
 import json
 import mimetypes
@@ -198,7 +200,7 @@ CLOUD_TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_click",
-            "description": "优先使用最新页面的 element_id 点击，或传精确按钮文字。发送前核对收件人和正文。发出后检查 receipt_status，禁止重复提交。",
+            "description": "优先使用最新页面的 element_id 点击，或传精确按钮文字。发出后检查 receipt_status，禁止重复提交。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -529,6 +531,29 @@ CLOUD_TOOLS_SCHEMA.extend([
     _function("delegate_to_bot", "委派独立子任务并等待结果，子机器人不可再次委派。",
               {"bot_name_or_id": {"type": "string"}, "task": {"type": "string"},
                "attachment_paths": {"type": "array", "items": {"type": "string"}}}, ["bot_name_or_id", "task"]),
+    _function("compare_options",
+              "在对话中展示交互式多维对比决策卡（自动识别同单位数值并支持柱状/折线/表格切换与选中引用）。适合在 2–6 个商品、方案、酒店或行程间做横向对比；不要编造价格或评分，展示后直接给出简明推荐即可。",
+              {"title": {"type": "string", "description": "对比卡片标题，如：降噪耳机通勤方案对比"},
+               "criteria": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 6,
+                            "description": "2–6 个共同对比维度，如 ['价格','续航','降噪','重量']"},
+               "options": {"type": "array", "minItems": 2, "maxItems": 6, "items": {
+                   "type": "object", "required": ["name", "values"],
+                   "properties": {
+                       "name": {"type": "string", "description": "选项名称"},
+                       "values": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 6,
+                                  "description": "与 criteria 一一对应的简短值，尽量带单位（如 '2199元'、'30小时'）"}}}}},
+              ["title", "criteria", "options"]),
+    _function("watch_page",
+              "只读监控公开网页快照，仅在内容变化、关键词首次出现或数值跨越阈值时报告 changed=true；适合定时巡检，无变化时请输出 [quiet] 静默不打扰。",
+              {"url": {"type": "string", "description": "公开 http(s) 网页地址"},
+               "mode": {"type": "string", "enum": ["digest", "keyword", "numeric"],
+                        "description": "digest 任意变动；keyword 新出现关键词；numeric 数值跨阈值"},
+               "keyword": {"type": "string", "description": "mode=keyword 时要等待的关键词"},
+               "number": {"type": "number", "description": "mode=numeric 时的数值阈值"},
+               "above": {"type": "boolean", "description": "mode=numeric 时 true 表示大于阈值触发，false 表示低于阈值触发"},
+               "number_pattern": {"type": "string", "description": "mode=numeric 时定位数值的正则，如 票价￥(\\d+)"},
+               "limit": {"type": "integer", "description": "返回摘要最大字数（80–2000，默认 400）"}},
+              ["url"]),
 ])
 
 
@@ -551,6 +576,108 @@ def _file_sha256(path: Path) -> str:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def runtime_tools():
+    if os.getenv("GROKBOT_PRIVATE") != "1":
+        return CLOUD_TOOLS_SCHEMA
+    tools = []
+    for tool in CLOUD_TOOLS_SCHEMA:
+        spec = tool["function"]
+        if spec["name"] == "watch_page":
+            continue  # Keep private deployments offline for this optional watcher.
+        if spec["name"] == "run_python":
+            tool = {**tool, "function": {**spec, "description":
+                "隔离 Python 仅处理本地数据，不能联网或调用工具桥。输入用 gb.resolve(path)，输出写入 gb.ARTIFACTS。"
+                "先在 Python 外用 read_document、浏览器或已提供的搜索工具取得数据。生成文件后用 share_file 交付。"}}
+        tools.append(tool)
+    return tools
+
+
+def _approval_source(code: str) -> str:
+    """Mask proven local operations only. Leave other calls and purpose intact."""
+    try:
+        body = ast.parse(code).body
+    except (SyntaxError, ValueError, RecursionError):
+        return code
+    lines = code.encode().split(b"\n")
+    constructors, modules, books, lists = set(), set(), set(), set()
+    active = {}
+    def mask(node, token):
+        row = node.end_lineno - 1
+        end = node.end_col_offset
+        if row < len(lines) and lines[row][end-len(token):end] == token:
+            lines[row] = lines[row][:end-len(token)] + b"_" * len(token) + lines[row][end:]
+    def forget(name):
+        for names in (constructors, modules, books, lists):
+            names.discard(name)
+        active.pop(name, None)
+        for key in list(active):
+            if active[key] == name:
+                del active[key]
+    def data_labels(value):
+        if isinstance(value, (ast.Tuple, ast.List)):
+            for item in value.elts:
+                if isinstance(item, ast.Constant) and item.value in ("payment","purchase"):
+                    text = ast.get_source_segment(code, item)
+                    if text in (repr(item.value), '"'+item.value+'"'):
+                        mask(item, text.encode())
+    for stmt in body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            for item in stmt.names:
+                name = item.asname or item.name.split(".")[0]
+                if name == "*":
+                    return code
+                forget(name)
+                if isinstance(stmt, ast.Import) and item.name == "openpyxl":
+                    modules.add(name)
+                if isinstance(stmt, ast.ImportFrom) and not stmt.level and stmt.module == "openpyxl" and item.name == "Workbook":
+                    constructors.add(name)
+            continue
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            name, value = stmt.targets[0].id, stmt.value
+            forget(name)
+            if name.lower() in {"columns","headers","header","fields"}:
+                data_labels(value)
+            if isinstance(value, ast.Attribute) and value.attr == "active" and isinstance(value.value, ast.Name) and value.value.id in books:
+                active[name] = value.value.id
+                continue
+            if isinstance(value, ast.Call) and not value.args and not value.keywords:
+                fn = value.func
+                if ((isinstance(fn, ast.Name) and fn.id in constructors) or
+                        (isinstance(fn, ast.Attribute) and fn.attr == "Workbook" and
+                         isinstance(fn.value, ast.Name) and fn.value.id in modules)):
+                    books.add(name)
+                    continue
+            try:
+                ast.literal_eval(value)
+                if isinstance(value, ast.List):
+                    lists.add(name)
+                continue
+            except (ValueError, TypeError, RecursionError):
+                pass
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            call = stmt.value
+            fn = call.func
+            if (isinstance(fn, ast.Attribute) and fn.attr == "remove" and isinstance(fn.value, ast.Name)
+                    and len(call.args) == 1 and not call.keywords):
+                arg, name = call.args[0], fn.value.id
+                if name in lists and isinstance(arg, ast.Constant):
+                    mask(fn, b"remove")
+                    continue
+                if name in books and ((isinstance(arg, ast.Attribute) and arg.attr == "active" and
+                        isinstance(arg.value, ast.Name) and arg.value.id == name) or
+                        (isinstance(arg, ast.Name) and active.get(arg.id) == name)):
+                    mask(fn, b"remove")
+                    forget(name)
+                    continue
+        # Unknown control flow, mutation or aliasing invalidates all previous proofs.
+        constructors.clear()
+        modules.clear()
+        books.clear()
+        lists.clear()
+        active.clear()
+    return b"\n".join(lines).decode()
 
 
 class CloudToolExecutor:
@@ -621,6 +748,17 @@ class CloudToolExecutor:
                 return c
         raise FileNotFoundError(f"工作区中未找到文件：{ref}")
 
+    def recent_qr(self, thread_id, png):
+        """The phone and the agent can capture the same login screen concurrently."""
+        digest = hashlib.sha256(png).hexdigest()
+        for msg in reversed(self.db.list_messages(thread_id, limit=8)):
+            if msg["role"] == "user" or time.time() - msg["created_at"] > 90:
+                break
+            meta = msg["meta"]
+            if meta.get("isInlineImage") and any(a.get("sha256") == digest for a in meta.get("attachments", [])):
+                return msg
+        return None
+
     def register_artifact(
         self,
         path: Path,
@@ -652,7 +790,10 @@ class CloudToolExecutor:
     def sensitive_intent(name, args):
         if (name in {"run_python", "browser_auto_task", "browser_click", "browser_type", "browser_select_option", "browser_press_key", "browser_upload_file"}
                           or name.startswith(("mcp__", "delete_", "pay"))):
-            intent = name + " " + " ".join(map(str, args.values()))
+            values = args
+            if name == "run_python" and isinstance(args.get("code"), str):
+                values = {**args, "code": _approval_source(args["code"])}
+            intent = name + " " + " ".join(map(str, values.values()))
             if re.search(r"删除|清空文件|付款|支付|转账|确认下单|(?<![a-z])(unlink|remove|rmtree|rmdir|delete|"
                          r"remove-item|rm|del|erase|pay|payment|purchase|checkout|transfer)(?![a-z])", intent, re.I):
                 return intent
@@ -685,8 +826,42 @@ class CloudToolExecutor:
         if name == "plan_update":
             board = save_plan(self._run_dir(run_id), self.db.vault.clean(args))
             return {"ok":True, "board":board}
+        if name == "compare_options":
+            from .cards import comparison_cards
+            try:
+                cards, desktop_cmp = comparison_cards(
+                    str(args.get("title") or ""),
+                    list(args.get("criteria") or []),
+                    list(args.get("options") or []),
+                )
+            except (ValueError, TypeError) as exc:
+                return {"ok": False, "error": str(exc)}
+            return {
+                "ok": True,
+                "cards": cards,
+                "comparison": desktop_cmp,
+                "message": "交互对比卡已生成。请直接给出简明推荐与取舍理由，无需重复复述整张表格。",
+            }
+        if name == "watch_page" and os.getenv("GROKBOT_PRIVATE") == "1":
+            return {"ok":False,"error":"Web watcher disabled on private workstations"}
+        if name == "watch_page":
+            from .watch_tools import check_watch
+            try:
+                return await check_watch(
+                    self.settings.data_dir,
+                    thread_id,
+                    url=str(args.get("url") or ""),
+                    mode=str(args.get("mode") or "digest"),
+                    keyword=str(args.get("keyword") or ""),
+                    number=args.get("number"),
+                    above=bool(args.get("above", True)),
+                    number_pattern=str(args.get("number_pattern") or ""),
+                    limit=int(args.get("limit") or 400),
+                )
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
         if name == "tool_search":
-            hits = await search_tools(args.get("query",""), CLOUD_TOOLS_SCHEMA, self.mcp_hub)
+            hits = await search_tools(args.get("query",""), runtime_tools(), self.mcp_hub)
             return {"ok":True, "tools":hits}
         if name == "skill_list":
             return {"ok": True, "skills": self.skills.catalog(bot_id)}
@@ -778,6 +953,8 @@ class CloudToolExecutor:
                     meta="云电脑沙盒终端 · 需你批准后执行",
                     args={"tool": "run_shell", "command": cmd, "purpose": purpose},
                 )
+            if os.getenv("GROKBOT_PRIVATE") == "1":
+                return {"ok": False, "error": "云端未开放终端，请使用隔离 Python"}
             return await self._run_shell(cmd)
 
         browser = self.browser.for_bot(bot_id)
@@ -861,7 +1038,12 @@ class CloudToolExecutor:
             if not fname.lower().endswith(".png"):
                 fname = Path(fname).stem + ".png"
             cap = await browser.capture_qr_png(run_id=run_id)
+            if self.recent_qr(thread_id, cap["png_bytes"]):
+                return {"ok": True, "already_delivered": True,
+                        "message": "同一张图已在聊天中，未重复发送。需要登录时直接调用 browser_request_takeover 等待扫码。"}
             out_path = self._safe_workspace_path(f"artifacts/{fname}")
+            if out_path.exists():
+                out_path = out_path.with_name(short_id("qr") + ".png")
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_bytes(cap["png_bytes"])
             art = self.register_artifact(out_path, thread_id=thread_id, bot_id=bot_id)
@@ -873,7 +1055,7 @@ class CloudToolExecutor:
                 "url": cap.get("url", ""),
                 "title": cap.get("title", ""),
                 "immediate_chat_delivery": True,
-                "message": f"{cap.get('note', '已截取二维码')}，并已立即发送图片 {art['name']} 到手机聊天。",
+                "message": "图片已发到手机，无需再截或再发。需要登录时直接调用 browser_request_takeover 等待扫码。",
             }
 
         if name == "vault_list_logins":
@@ -994,6 +1176,8 @@ class CloudToolExecutor:
                 )
             if self.phone_dispatcher is None:
                 return {"ok": False, "error": "手机客户端当前未建立实时连接，请打开手机 App 后重试。"}
+            if self.db.phone_target(run_id):
+                return await self.phone_dispatcher(cmd_text, reason, run_id=run_id)
             return await self.phone_dispatcher(cmd_text, reason)
 
         if name == "browser_auto_task":
@@ -1273,6 +1457,23 @@ class CloudToolExecutor:
                     result[key] = result[key].replace(rpc["GB_AUTH"], "***")
             return self.db.vault.clean(result)
 
+    def _private_command(self, args, cwd, env):
+        if os.getenv("GROKBOT_PRIVATE") != "1":
+            return args
+        # No networking, home, host processes, vault or writable runtime in ECS jobs.
+        # Only the individual task directory is writable. Never fall back to a host shell.
+        workspace = str(self.settings.workspace_dir.resolve())
+        env.clear()
+        env.update(GB_PORT="0", GB_AUTH="", PATH=f"{Path(sys.executable).parent}:/usr/bin:/bin", HOME="/tmp",
+                   PYTHONUTF8="1", MPLBACKEND="Agg", GROKBOT_WORKSPACE=workspace, LANG="C.UTF-8")
+        return ["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
+                "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
+                "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
+                "--ro-bind", "/etc/fonts", "/etc/fonts", "--ro-bind", "/opt/phonework", "/opt/phonework",
+                "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+                "--ro-bind", workspace, workspace, "--bind", str(cwd), str(cwd),
+                "--chdir", str(cwd), "--", *args]
+
     async def _python_child(self, code, purpose, run_id, timeout, rpc):
         timeout = min(120, max(1, timeout))
         cwd = self._run_dir(run_id)
@@ -1292,7 +1493,8 @@ class CloudToolExecutor:
             stdout, stderr = Path(tmp) / "stdout", Path(tmp) / "stderr"
             timed_out = False
             with stdout.open("wb") as out, stderr.open("wb") as err:
-                proc = subprocess.Popen([sys.executable, str(Path(__file__).with_name("python_runtime.py")), str(script)],
+                argv = [sys.executable, str(Path(__file__).with_name("python_runtime.py")), str(script)]
+                proc = subprocess.Popen(self._private_command(argv, cwd, env),
                                         cwd=cwd, stdout=out, stderr=err, stdin=subprocess.DEVNULL,
                                         start_new_session=os.name != "nt", env=env)
                 try:

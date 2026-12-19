@@ -15,6 +15,10 @@ async function test() {
     let uploads = 0, attempted = 0, releaseSend, control
     const sent = [], created = [], actions = [], hellos = []
     const gate = new Promise(resolve => { releaseSend = resolve })
+    let resolveLogin
+    const login = new Promise(resolve => { resolveLogin = resolve })
+    const loginCard = { id: 'qr-login', role: 'bot', bot_id: 'bot-2', content: '请扫码并确认。',
+      meta: { isLiveComputerLink: true, takeoverRequest: { reason: 'login', status: 'waiting' } } }
     await page.addInitScript(() => localStorage.setItem('grokbot_cloud_url_v1', location.origin))
     await page.routeWebSocket(/.*/, ws => {
       if (ws.url().includes('/phone-bridge')) {
@@ -36,13 +40,21 @@ async function test() {
       if (p.startsWith('/assets/')) return route.fulfill({ path: path.join(dist, 'assets', path.basename(p)) })
       if (p === '/api/bootstrap') return json({ last_seq: 0, bots: [
         { id: 'bot-guide', name: 'Guide', is_primary: true }, { id: 'bot-2', name: '同事' },
-      ], messages_by_bot: { 'bot-2': [{ id: 'old', role: 'user', bot_id: 'bot-2', content: '原有历史' }] } })
+      ], messages_by_bot: { 'bot-2': [{ id: 'old', role: 'user', bot_id: 'bot-2', content: '原有历史' }, loginCard] } })
+      if (p === '/api/events/stream') {
+        if (url.searchParams.get('after_seq') !== '0') return route.fulfill({ body: '' })
+        const event = { seq: 1, type: 'message.updated', thread_id: 'thread-bot-2',
+          payload: { message: { ...loginCard, content: '已登录，继续处理',
+            meta: { takeoverRequest: { reason: 'login', status: 'handed_back', automatic: true } } } } }
+        return login.then(() => route.fulfill({ contentType: 'text/event-stream', body: 'data: ' + JSON.stringify(event) + '\n\n' }))
+      }
       if (p === '/api/bots/bot-2' && req.method() === 'DELETE') return route.fulfill({ status: 409 })
       if (p === '/api/threads') {
         created.push(req.postDataJSON().bot_id)
         if (created.length === 1) return route.fulfill({ status: 503 })
         return json({ thread: { ...req.postDataJSON(), id: 'conv-' + created.length } })
       }
+      if (p.includes('/receipts/')) return json({message_id:null})
       if (p === '/api/uploads') return json({ id: 'art-' + (++uploads) })
       if (p.endsWith('/messages') && req.method() === 'POST') {
         sent.push(req.postDataJSON())
@@ -54,6 +66,14 @@ async function test() {
     })
     await page.goto('http://127.0.0.1:18919/')
     await txt('同事').click()
+    await btn('接管电脑').waitFor()
+    assert.equal(await page.getByText('请扫码并确认。', { exact: true }).count(), 1)
+    await txt('查看 同事 的电脑').waitFor()
+    resolveLogin()
+    await txt('已登录，继续处理').waitFor()
+    assert.equal(await btn('接管电脑').count(), 0)
+    assert.equal(await txt('请扫码并确认。').count(), 0)
+    console.log('PASS login card updates in place and removes stale controls')
     await btn('机器人详情与设置').click()
     const confirm = page.waitForEvent('dialog')
     page.once('dialog', dialog => dialog.dismiss())

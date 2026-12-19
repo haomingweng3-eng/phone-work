@@ -20,6 +20,8 @@ def resolve(path):
 
 
 def _read(name, **args):
+    if not _port or not _auth:
+        raise RuntimeError("隔离 Python 没有读取工具桥，请在 Python 外调用读取工具")
     conn = HTTPConnection("127.0.0.1", _port, timeout=50)
     try:
         conn.request("POST", "/read", json.dumps(dict(name=name, args=args)).encode(),

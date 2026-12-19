@@ -1,8 +1,18 @@
 # Phone Work
 
+**[私网连接教程：ECS、手机与 Windows 配对](PRIVATE_NETWORK.md)**
+
+当前源码新增 iSDU 实时课表查询、跨周滚动和系统闹钟。公开版为源码快照，不含个人服务器凭据、私有原页和安装包。
+
 面向软件项目比赛的个人智能工作站。手机端提出任务、查看过程、接管浏览器或审批操作，云端执行检索、计算、网页交互与文件交付。项目内部使用 Grok Bot 作为应用名，属于独立项目。
 
-**当前版本**　Android v3.1.6 · 云端执行内核 V6
+**当前版本**　Android v3.1.16 · Windows 分栏版 · ECS v3114b · DSH + V6
+
+**[阅读项目介绍与使用指南](PROJECT_GUIDE.md)** · **[AI 开发交接与源码定位](AI_HANDOFF.md)**
+
+从手机发起任务，在电脑继续同一条云端对话。点击支持预览的附件或酒店详情链接，右侧查看内容，左侧继续聊天。
+
+[手机功能入口](PROJECT_GUIDE.md#3-手机端功能地图) · [电脑功能入口](PROJECT_GUIDE.md#4-windows-电脑端功能地图) · [示例任务](PROJECT_GUIDE.md#5-三个可以直接试的任务) · [源码导航](PROJECT_GUIDE.md#7-维护时去哪里找代码)
 
 ## 示例任务
 
@@ -18,6 +28,7 @@
 | [android](android) | Capacitor Android 应用、语音和手机操作桥 |
 | [engine-core](engine-core) | Kotlin 执行引擎和单元测试 |
 | [cloud-backend](cloud-backend) | FastAPI 后端、智能体调度、MCP、浏览器及交付校验 |
+| [desktop-web](desktop-web) | Zivora 原页适配、Windows 客户端和分栏预览 |
 | [tools](tools) | 命令行客户端 |
 
 ## 本地运行

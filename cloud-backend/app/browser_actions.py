@@ -212,7 +212,7 @@ class BrowserActions:
                 if(msg.length>240)break;
                 if(!/主题/.test(msg)||!/发送/.test(msg)||!/为空|空白|未填|未写|没[有填写输]|未输|无主题|不填/.test(msg))continue;
                 if(!box && !/取消/.test(msg))continue;
-                if(/删除|付款|密码|验证|授权|格式错误|附件|风险/.test(msg))break;
+                if(/删除|付[款费]|支付|密码|验证|授权|格式错误|附件|风险|异常|无效|外部|敏感|群发|抄送|密送|定时|撤回|转发|加密|公开|保密|其他收件人/.test(msg))break;
                 hits.push({x:cx+x,y:cy+y,msg});
                 break;
               }
@@ -285,6 +285,7 @@ class BrowserActions:
           e=e.closest('button,a,input,[role=button],[onclick]')||e;
           const label=(e.getAttribute('aria-label')||e.innerText||e.title||e.value||'').trim().replace(/\s/g,'');
           if(/^(?:立即|确认)?发送(?:邮件|消息)?(?:\(|（|$)|^send(?:mail|message)?$/i.test(label))return 'send';
+          if(/^(?:加入购物车|加购物车|加购|放入购物车|addto(?:cart|basket))$/i.test(label))return 'cart';
           if(/^(?:确认|立即)?(?:提交|登记|报名|下单|支付|付款|发布|删除|购买)|^(?:submit|checkout|purchase)$/i.test(label))return 'submit';
           return '';
         })(""" + json.dumps(point) + ")")

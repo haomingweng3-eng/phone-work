@@ -15,6 +15,7 @@ import json
 import sys
 import tempfile
 import time
+import pytest
 from pathlib import Path
 from typing import Any
 
@@ -492,7 +493,7 @@ def test_7_dsh_bridge_context_compaction_and_5g_tunnel_security():
 
             # 2. Scripted planners are independent of the user's selected live engine.
             cfg = client.put("/api/config", json={"agent_engine": "dsh"}).json()
-            assert cfg["agent_engine"] == "dsh"
+            assert cfg["agent_engine"] == ("dsh" if ds["installed"] else "native_mcp")
             container.runner.planner = ScriptedPlanner([
                 PlannerDecision(kind="done", content="测试完成。"),
             ])
@@ -677,6 +678,7 @@ def test_m2_stream_and_active_steps(tmp_path, monkeypatch):
     import httpx
     app = _make_test_app(tmp_path)
     c = app.state.container
+    c.db.set_setting("agent_engine","native_mcp")
     turns = [
         [{"tool_calls": [{"id": "t", "index": 0, "function": {"name": "phone_bridge",
                          "arguments": '{"command_text":"设置闹钟"}'}}]}],
@@ -1153,6 +1155,30 @@ def test_m8_diagnostics(tmp_path):
         assert "sk-test" not in response.text and "pairing_code" not in response.text
 
 
+def test_dsh_default_and_saved_preference(tmp_path, monkeypatch):
+    app = _make_test_app(tmp_path)
+    c = app.state.container
+    bridge = c.dsh_bridge
+    def installed(ready):
+        monkeypatch.setattr(bridge,"_find_dsh_command",lambda: ("dsh" if ready else "",[], "local"))
+    with TestClient(app) as client:
+        installed(True)
+        assert client.get("/api/config").json()["agent_engine"]=="dsh"
+        assert client.get("/api/health").json()["agent_engine"]=="dsh"
+        assert client.get("/api/bootstrap").json()["config"]["agent_engine"]=="dsh"
+        installed(False)
+        assert client.get("/api/config").json()["agent_engine"]=="native_mcp"
+        assert not c.db.get_setting("agent_engine")
+        installed(True)
+        assert client.put("/api/config",json={"agent_engine":"native_mcp"}).json()["agent_engine"]=="native_mcp"
+        assert c.runner.engine_config()["agent_engine"]=="native_mcp"
+        assert client.put("/api/config",json={"agent_engine":"dsh"}).json()["agent_engine"]=="dsh"
+        monkeypatch.setattr(bridge,"_find_dsh_command",lambda: (str(tmp_path/"broken"/"dsh.cmd"),[], "local"))
+        assert c.runner.engine_config()=={"agent_engine":"native_mcp","dsh_installed":False}
+        installed(True)
+        assert c.runner.engine_config()["agent_engine"]=="dsh"
+
+
 def test_dsh_sdk_workstation(tmp_path, monkeypatch):
     """Real DSH + local model fixture + real browser. No paid requests or user data."""
     import threading
@@ -1227,14 +1253,14 @@ def test_dsh_sdk_workstation(tmp_path, monkeypatch):
             actions.extend([("browser_navigate",{"url":url}), ("browser_read_page",{}),
                             ("browser_click",{"element_id":1}), ("browser_read_page",{}),
                             ("save_document",{"filename":"result.txt","content":"云端回读792"}), "已保存结果。"])
-            rid = client.post(f"/api/threads/{tid}/messages",json={"text":"/dsh 浏览器打开练习站，展开并保存为 txt 文件"}).json()["run_id"]
+            rid = client.post(f"/api/threads/{tid}/messages",json={"text":"浏览器打开练习站，展开并保存为 txt 文件"}).json()["run_id"]
             run = wait(rid, "completed")
             assert run["engine_used"] == "dsh"
             assert [s["tool"] for s in run["steps"]] == ["dsh_kernel","browser_navigate",
                 "browser_read_page","browser_click","browser_read_page","save_document"]
             assert "云端回读792" in prompts[4]["messages"][-1]["content"]
             assert not actions
-            assert c.db.get_setting("agent_engine","native_mcp") == "native_mcp"
+            assert not c.db.get_setting("agent_engine")
             assert prompts[0]["enable_thinking"] is False
             names = {t["function"]["name"] for t in prompts[0]["tools"]}
             assert {"browser_read_page","run_shell","run_python"} <= names
@@ -1267,6 +1293,7 @@ def test_dsh_sdk_workstation(tmp_path, monkeypatch):
             assert not any(s["tool"] == "save_document" for s in run["steps"])
             assert not list((tmp_path/"workspace").rglob("stale.txt"))
             previous = rid
+            client.put("/api/config",json={"agent_engine":"native_mcp"}).raise_for_status()
             actions.extend([("browser_navigate",{"url":url+"/compose"}), ("browser_read_page",{}),
                             ("browser_type",{"element_id":1,"text":"test@example.invalid"}),
                             ("browser_press_key",{"key":"Enter"}),
@@ -1277,7 +1304,106 @@ def test_dsh_sdk_workstation(tmp_path, monkeypatch):
             run = wait(rid, "completed")
             assert run["engine_used"]=="dsh" and run["steps"][-1]["receipt_status"]=="confirmed"
             assert "邮件发送成功" in prompts[-1]["messages"][-1]["content"]
+            assert c.runner.engine_config()["agent_engine"]=="native_mcp"
             assert not actions
+
+            actions.extend([("browser_navigate",{"url":url}),
+                            ("browser_request_takeover",{"reason":"login","message":"请登录"}),
+                            ("browser_read_page",{}), "登录后显示个人中心。"])
+            rid = client.post(f"/api/threads/{tid}/messages",json={"text":"/dsh 打开练习站，登录后查看页面"}).json()["run_id"]
+            wait(rid,"waiting_takeover")
+            start = len(prompts)
+            client.portal.call(c.browser._js, """document.body.innerHTML='<h1>个人中心</h1><button>退出登录</button>'""")
+            run = wait(rid,"completed")
+            assert run["engine_used"]=="dsh" and not actions and len(prompts)==start+2
+            assert "login_detected" in prompts[start]["messages"][-1]["content"]
+            assert "手机对话先说结果" in json.dumps(prompts[start],ensure_ascii=False)
+            assert "个人中心" in prompts[-1]["messages"][-1]["content"]
+
+            # Use the actual DSH bridge with a local model and simulated mail site.
+            actions.extend([("browser_navigate",{"url":url}),
+                            ("browser_request_takeover",{"reason":"login","message":"请扫码"}),
+                            ("browser_read_page",{}), ("browser_click",{"selector":"发送"})])
+            rid = client.post(f"/api/threads/{tid}/messages",json={
+                "text":"/dsh 打开练习邮箱，我扫码登入，a@example.invalid发送你好"}).json()["run_id"]
+            wait(rid,"waiting_takeover")
+            client.portal.call(c.browser._js, """document.body.innerHTML=
+                '<button>退出登录</button><input placeholder="收件人" value="a@example.invalid"><textarea>你好</textarea>'+
+                '<button onclick="document.querySelector(\\'dialog\\').showModal()">发送</button>'+
+                '<dialog>主题为空，是否继续发送？<button onclick="this.closest(\\'dialog\\').close();document.querySelector(\\'output\\').innerText=\\'邮件发送成功\\'">确定</button>'+
+                '<button>取消</button></dialog><output role="status"></output>'""")
+            run = wait(rid,"completed")
+            assert run["engine_used"]=="dsh" and not actions
+            assert run["evidence"]["turn_limit"] > c.runner.MAX_TURNS
+            assert run["steps"][-1]["receipt_status"]=="confirmed"
+            assert c.db.run_message(rid)["content"]=="邮件已发送成功。"
+
+            # Observe the real SDK's OpenAI wire payload for an upload and a screenshot.
+            import base64
+            import io
+            from PIL import Image
+            from unittest.mock import AsyncMock
+            client.put("/api/config",json={"model":"deepseek-flash","vision_model":"deepseek-flash",
+                                          "agent_engine":"dsh"}).raise_for_status()
+            review = AsyncMock(return_value="unexpected summary")
+            monkeypatch.setattr(c.planner,"brief_review",review)
+            sample = io.BytesIO()
+            Image.new("RGB",(320,180),"blue").save(sample,"PNG")
+            file = client.post("/api/uploads",files={"file":("sample.png",sample.getvalue(),"image/png")}).json()
+            actions.extend([("browser_screenshot",{}), "已对照当前页面，图片为蓝色。"])
+            start = len(prompts)
+            rid = client.post(f"/api/threads/{tid}/messages",json={
+                "text":"对比图片和当前网页，回答图片的颜色","attachments":[file["id"]]}).json()["run_id"]
+            run = wait(rid,"completed")
+            assert run["engine_used"]=="dsh" and run["evidence"]["native_images"]==2
+            assert len(prompts)==start+2 and not actions
+            review.assert_not_awaited()
+            def inspect_images(req):
+                images = []
+                for message in req["messages"]:
+                    content = message["content"]
+                    if isinstance(content,str):
+                        assert "base64," not in content
+                        continue
+                    for block in content or []:
+                        if block["type"]=="image_url":
+                            data = block["image_url"]["url"].split(",",1)[1]
+                            images.append(Image.open(io.BytesIO(base64.b64decode(data,validate=True))))
+                        else:
+                            assert "base64," not in block.get("text","")
+                return images
+            uploaded, = inspect_images(prompts[start])
+            assert uploaded.getpixel((10,10))[2]>220
+            images = inspect_images(prompts[-1])
+            assert len(images)==2 and images[-1].width>images[0].width
+            assert "base64," not in json.dumps(run)
+            assert "base64," not in json.dumps(c.db.run_message(rid))
+
+            # A replan should retain the user's image but drop the previous task's screen.
+            waiting.clear()
+            release.clear()
+            actions.extend([("browser_screenshot",{}),"pause","按要求只描述原图。"])
+            rid = client.post(f"/api/threads/{tid}/messages",json={
+                "text":"/dsh 对比网页和图片","attachments":[file["id"]]}).json()["run_id"]
+            assert waiting.wait(25)
+            assert len(inspect_images(prompts[-1]))==2
+            update = client.post(f"/api/threads/{tid}/messages",json={"text":"只描述原图"}).json()
+            assert update["run_id"]==rid
+            release.set()
+            run = wait(rid,"completed")
+            original, = inspect_images(prompts[-1])
+            assert original.getpixel((10,10))[2]>220 and not actions
+            assert not any(s["tool"]=="save_document" for s in run["steps"])
+            review.assert_not_awaited()
+
+            # Distinct text and vision models must keep the separate review route.
+            c.db.set_setting("llm_vision_model","other-vision")
+            actions.extend([("browser_screenshot",{}),"当前网页已核对。"])
+            rid = client.post(f"/api/threads/{tid}/messages",json={"text":"查看当前网页"}).json()["run_id"]
+            run = wait(rid,"completed")
+            assert "native_images" not in run["evidence"] and not inspect_images(prompts[-1])
+            assert "unexpected summary" in json.dumps(prompts[-1]["messages"])
+            review.assert_awaited_once()
     finally:
         release.set()
         server.shutdown()
@@ -1395,6 +1521,7 @@ def test_p1_e04_planner_failures(tmp_path, monkeypatch):
     from unittest.mock import AsyncMock
     app = _make_test_app(tmp_path)
     c = app.state.container
+    c.db.set_setting("agent_engine","native_mcp")
     with TestClient(app) as client:
         def run():
             rid = client.post("/api/threads/thread-bot-guide/messages", json={"text": "介绍北京"}).json()["run_id"]
@@ -2617,7 +2744,22 @@ def test_vault_secure_store_blind_fill_zero_leak(tmp_path):
         srv.shutdown()
 
 
-def test_qr_capture_immediate_delivery_and_takeover_steer_wakeup(tmp_path):
+def test_login_confirmation_requires_account_controls():
+    from app.browser_handoff import login_confirmed
+    start = "https://mail.qq.com/login"
+    page = {"url":"https://wx.mail.qq.com/home", "elements":[
+        {"label":label, "visible":True, "tag":"a"} for label in ("写信","收件箱(23)","已发送")]}
+    assert login_confirmed(start,page)
+    for text in ("请完成安全验证","确认支付","扫码登录"):
+        assert not login_confirmed(start,dict(page,text=text))
+    assert not login_confirmed(start,dict(page,url="https://mail.qq.com.example.org/home"))
+    assert not login_confirmed(start,dict(page,elements=[]))
+    assert not login_confirmed(start,dict(page,elements=[{"visible":False,"label":"退出登录"}]))
+    assert not login_confirmed(start,dict(page,elements=[{"visible":True,"label":"退出登录","tag":"editor"}]))
+
+
+@pytest.mark.parametrize("mode", ["steer","auto","early_finish"])
+def test_qr_capture_immediate_delivery_and_takeover_steer_wakeup(tmp_path,mode):
     """Verifies QR is cropped, enlarged & IMMEDIATELY delivered to chat before takeover pauses, and follow-up text wakes takeover."""
     from http.server import BaseHTTPRequestHandler, HTTPServer
     import threading
@@ -2661,11 +2803,15 @@ def test_qr_capture_immediate_delivery_and_takeover_steer_wakeup(tmp_path):
         c.runner.planner = ScriptedPlanner([
             _call("browser_navigate", url=qr_url),
             _call("browser_capture_qr", caption="测试高清二维码"),
-            _call("browser_request_takeover", reason="login", message="请扫上面二维码登录"),
-            PlannerDecision(kind="done", content="收到你的新要求，已立刻切换到账号密码方式！"),
+            _call("browser_screenshot"),
+            _call("browser_capture_qr", caption="重复调用"),
+            (PlannerDecision(kind="done",content="请回复已登入。") if mode=="early_finish" else
+             _call("browser_request_takeover", reason="login", message="请扫上面二维码登录")),
+            PlannerDecision(kind="done", content="已切换到账号密码方式。" if mode=="steer" else "已登录。"),
         ])
         with TestClient(app) as client:
-            rid = client.post("/api/threads/thread-bot-guide/messages", json={"text": "打开扫码页并截二维码给我"}).json()["run_id"]
+            task = "打开扫码页并截二维码给我" if mode=="steer" else "打开扫码页并截图，登录后告诉我结果"
+            rid = client.post("/api/threads/thread-bot-guide/messages", json={"text": task}).json()["run_id"]
 
             # Wait until run pauses on waiting_takeover
             for _ in range(80):
@@ -2680,10 +2826,37 @@ def test_qr_capture_immediate_delivery_and_takeover_steer_wakeup(tmp_path):
             qr_msgs = [m for m in msgs if (m.get("meta") or {}).get("isInlineImage")]
             assert len(qr_msgs) == 1
             qr_att = qr_msgs[0]["meta"]["attachments"][0]
+            duplicate = client.post("/api/computer/capture-qr",json={}).json()
+            assert duplicate["already_delivered"] and duplicate["message"]["id"]==qr_msgs[0]["id"]
+            assert len([m for m in c.db.list_messages("thread-bot-guide") if m["meta"].get("isInlineImage")]) == 1
             qr_path = c.settings.workspace_dir / qr_att["rel_path"]
             assert qr_path.is_file()
             with Image.open(qr_path) as im:
                 assert im.width >= 520 and im.height >= 520
+
+            if mode!="steer":
+                if mode=="auto":
+                    assert client.portal.call(c.browser.handoff.claim_human,"phone")
+                client.portal.call(c.browser._js, """(() => {
+                    document.title='个人中心';
+                    document.body.innerHTML='<button>退出登录</button>';
+                    return true;
+                })()""")
+                if mode=="auto":
+                    time.sleep(1.9)
+                    assert c.db.get_run(rid)["status"]=="waiting_takeover"
+                    client.portal.call(c.browser.handoff.release_human,"phone")
+                assert _await_run(c,rid)["status"]=="completed"
+                msgs = c.db.list_messages("thread-bot-guide")
+                assert sum(m["role"]=="user" for m in msgs)==1
+                cards = [m for m in msgs if m["meta"].get("takeoverRequest")]
+                assert len(cards)==1 and cards[0]["meta"]["takeoverRequest"]["automatic"]
+                assert cards[0]["content"]=="已登录，继续处理"
+                events = c.db.list_events_after(0)
+                assert sum(e["type"]=="takeover.resolved" for e in events)==1
+                assert any(e["type"]=="message.updated" and e["payload"]["message"]["id"]==cards[0]["id"] for e in events)
+                assert "已检测到登录后的页面" in str(c.runner.planner.received_messages[-1])
+                return
 
             # CRITICAL CHECK: User sending follow-up message while waiting_takeover MUST wake the bot immediately!
             steer = client.post("/api/threads/thread-bot-guide/messages", json={"text": "可以账号密码登入吗"})
@@ -2879,6 +3052,7 @@ def test_p7_adaptive_reasoning_planboard_toolsearch_and_codeact(tmp_path, monkey
     app = _make_test_app(tmp_path)
     c = app.state.container
     c.settings.default_model = "deepseek-v4-flash"
+    c.db.set_setting("agent_engine","native_mcp")
     hub = c.mcp_hub
     fn = "mcp__finance__get_stock_quote"
     hub.get_server("finance").tools = [{"name":"get_stock_quote","description":"股票价格"}]
@@ -3072,6 +3246,7 @@ img.save('pic.png')
             files = c.db.run_message(rid)["meta"]["attachments"]
             assert len(files)==1 and not check_file(c.settings.workspace_dir/files[0]["rel_path"])
         c.runner.planner = native
+        c.db.set_setting("agent_engine","native_mcp")
         calls = AsyncMock(side_effect=[_call("mcp__websearch__web_search",query="a"),
             _call("mcp__websearch__web_search",query="b"),_call("mcp__knowledge__read",query="c"),
             PlannerDecision(kind="done",content="换源后核实了数据。")])
@@ -3427,6 +3602,47 @@ def test_mail_view_never_steers_or_executes(tmp_path):
         client.post(f"/api/runs/{rid}/cancel")
 
 
+def test_mail_direct_blank_subject_single_click(tmp_path):
+    from urllib.parse import quote
+    from app.runner import _direct_mail
+    app = _make_test_app(tmp_path)
+    c = app.state.container
+    tid = "thread-bot-guide"
+    request = "打开qq邮箱，我扫码登入，a@example.invalid发送你好"
+    assert _direct_mail(request) and _direct_mail("发送")
+    assert not _direct_mail("先给我确认，"+request)
+    assert not _direct_mail(request+"，先别发")
+    assert not _direct_mail(request+"，抄送b@example.invalid")
+    html = """<meta charset=utf-8><div class="receiver-editor-wrap"><span class="label-text">收件人</span>
+      <div class="xmail-cmp-accounts-editor receiver-editor"><div class="xmail-cmp-account">昵称</div></div></div>
+      <textarea>你好</textarea>
+      <button onclick="starts++;document.querySelector('dialog').showModal()">发送</button>
+      <dialog>您没有填写邮件主题，是否继续发送？
+        <button onclick="sent++;this.closest('dialog').close();setTimeout(()=>document.querySelector('output').innerText='邮件发送成功',2100)">确定</button>
+        <button>取消</button></dialog><output role="status"></output>
+      <script>window.starts=window.sent=0</script>"""
+    with TestClient(app) as client:
+        for receipt in (True,False):
+            fixture = html
+            if not receipt:
+                fixture = fixture.replace("邮件发送成功","发送中")
+            client.portal.call(c.browser.agent_navigate,"fixture","data:text/html;charset=utf-8,"+quote(fixture))
+            c.runner.planner = ScriptedPlanner([_call("browser_read_page"),_call("browser_click",selector="发送"),
+                                                _call("browser_click",selector="发送")])
+            rid = client.post(f"/api/threads/{tid}/messages",json={"text":request}).json()["run_id"]
+            if not receipt:
+                time.sleep(1.5)
+            run = _await_run(c,rid)
+            assert len(c.runner.planner.received_messages)==2
+            if not receipt:
+                assert run["reason_code"]=="unverified_action" and "没有重发" in run["error_msg"]
+                assert client.portal.call(c.browser._js,"[starts,sent]")==[1,1]
+            else:
+                assert run["status"]=="completed" and run["steps"][-1]["receipt_status"]=="confirmed"
+                assert c.db.run_message(rid)["content"]=="邮件已发送成功。"
+                assert client.portal.call(c.browser._js,"[starts,sent]")==[1,1]
+
+
 def test_mail_blank_subject_confirmation(tmp_path):
     from urllib.parse import quote
     app = _make_test_app(tmp_path)
@@ -3603,6 +3819,7 @@ def test_p12_execution_filter_and_rewrite(tmp_path,monkeypatch):
     app = _make_test_app(tmp_path)
     c = app.state.container
     planner = c.runner.planner
+    c.db.set_setting("agent_engine","native_mcp")
     with TestClient(app) as client:
         c.runner.planner = ScriptedPlanner([_call("email_send",to="x@example.org",subject="a",body="b"),
             _call("list_workspace"),PlannerDecision(kind="done",content="草稿正文。")])

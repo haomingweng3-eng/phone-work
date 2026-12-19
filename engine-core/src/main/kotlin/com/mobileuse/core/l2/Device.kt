@@ -143,6 +143,19 @@ class L2Device(val phone: Phone, val images: Images) {
                 "等了 ${Py.str(action["seconds"] ?: 2)} 秒"
             }
             "set_value" -> setValue(action, screen)
+            "set_alarm" -> {
+                val hour = (action["hour"] as Number).toInt()
+                val minute = (action["minute"] as Number).toInt()
+                val label = (action["label"] as String?).orEmpty().trim()
+                val args = linkedMapOf<String, Any?>("hour" to hour, "minute" to minute, "label" to label)
+                (action["year"] as? Number)?.let { args["year"] = it.toInt() }
+                (action["month"] as? Number)?.let { args["month"] = it.toInt() }
+                (action["day"] as? Number)?.let { args["day"] = it.toInt() }
+                val r = phone.req("set_alarm", args)
+                if (!r.ok()) throw DeviceError("后台设闹钟失败：${r["error"] ?: r}")
+                val hm = String.format("%02d:%02d", hour, minute)
+                if (label.isNotEmpty()) "已在后台静默设置 $hm 闹钟（$label）" else "已在后台静默设置 $hm 闹钟"
+            }
             else -> throw ActionError("$a 不在手机上执行")
         }
     }

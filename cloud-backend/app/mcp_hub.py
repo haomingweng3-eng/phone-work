@@ -143,6 +143,7 @@ class McpHub:
             # ── 11 个免 Key 开箱即用的内置标准 Python MCP（默认启用）──
             ("websearch", "app.mcp_websearch_server", "网页与新闻搜索", "免密钥全网与新闻搜索，可在保险库配置 TAVILY_API_KEY 或 BOCHA_API_KEY 提速", "信息检索"),
             ("fetch", "app.mcp_fetch_server", "极速网页抓取 (MCP)", "免开浏览器秒级抓取网页正文、文档与公开接口数据", "信息检索"),
+            ("travel", "app.mcp_travel_server", "旅行与酒店", "酒店实时报价、航班入口与地图定位", "出行查票"),
             ("12306", "app.mcp_12306_server", "12306 高铁/火车票 (MCP)", "直连官方 12306 查询全国高铁动车车次、时刻、历时与实时余票（免 Key）", "出行查票"),
             ("weather", "app.mcp_weather_server", "天气预报", "Open-Meteo 全球城市天气、气温与降水预报，最长 15 天（免 Key）", "生活"),
             ("calendar", "app.mcp_calendar_server", "个人日历", "查询、新建、到期提醒与导出 .ics 日历文件（免 Key）", "生活"),
@@ -413,7 +414,7 @@ class McpHub:
         ]
 
     _BUILTIN_PY_IDS = frozenset({
-        "12306", "weather", "websearch", "calendar", "fetch",
+        "travel", "12306", "weather", "websearch", "calendar", "fetch",
         "finance", "knowledge", "hotnews", "media", "time_utils", "sqlite_data",
     })
     _OPTIONAL_VAULT_SERVERS = frozenset({"context7"})

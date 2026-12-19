@@ -6,6 +6,7 @@ export default function apply(ctx) {
   const input = createInterface({ input: process.stdin })
   const installed = new Set()
   const pending = new Map()
+  const attachments = ctx.get('attachments')
   const notify = (method, params) =>
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n')
 
@@ -14,7 +15,20 @@ export default function apply(ctx) {
     if (installed.has(name)) return
     ctx.tools.register({
       name, description, parameters,
-      output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
+      output: {
+        schema: {
+          type: 'object',
+          required: ['text','images'],
+          properties: {
+            text: { type: 'string' },
+            images: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          },
+        },
+        render: (_, value) => [
+          { type: 'text', text: value.text },
+          ...value.images.map(attachment => ({ type: 'image', attachment })),
+        ],
+      },
       async execute(args, { signal }) {
         signal.throwIfAborted()
         const id = randomUUID()
@@ -24,7 +38,17 @@ export default function apply(ctx) {
         signal.addEventListener('abort', abort, { once: true })
         try {
           notify('phonework.call', { id, name, args })
-          return await promise
+          const result = await promise
+          const images = []
+          for (const image of result.images ?? []) {
+            signal.throwIfAborted()
+            images.push(await attachments.saveImage({
+              data: Buffer.from(image.data, 'base64'),
+              mediaType: image.mimeType,
+              name: 'screen.jpg',
+            }))
+          }
+          return { text: result.text, images }
         } finally {
           pending.delete(id)
           signal.removeEventListener('abort', abort)
@@ -40,7 +64,7 @@ export default function apply(ctx) {
       for (const tool of params.tools) bind(tool)
       notify('phonework.bound', { count: installed.size })
     } else if (method === 'phonework.result') {
-      pending.get(params.id)?.(params.text)
+      pending.get(params.id)?.(params)
     }
   })
   ctx.on('dispose', () => input.close())

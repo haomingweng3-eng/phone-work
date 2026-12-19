@@ -16,6 +16,9 @@
     <uses-permission android:name="android.permission.WRITE_CALENDAR" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.VIBRATE" />
 
     <queries>
         <intent>
@@ -82,6 +85,8 @@
                 android:value="Unified Mobile-Use V0 + dsh-Go L2 accessibility service for Grok Bot assistant" />
         </service>
 
+        <activity android:name=".HotelActivity" android:exported="false" android:theme="@style/AppTheme.NoActionBar" />
+
         <!-- Original mobile-use diagnostic & log settings activity -->
         <activity
             android:name="com.mobileuse.v0.SettingsActivity"
@@ -100,6 +105,21 @@
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
         </service>
+
+        <!-- Opt-in important notification guard (OTP-filtered, lockscreen-private, tap-to-review) -->
+        <service
+            android:name=".ImportantMessages"
+            android:exported="false"
+            android:label="Phone Work 重要消息守卫"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <receiver
+            android:name=".phone.CourseAlarmReceiver"
+            android:exported="false" />
 
         <provider
             android:name="com.mobileuse.v0.AppsProvider"

@@ -178,6 +178,10 @@ class V0Service : AccessibilityService() {
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             trackWindow(event)
         }
+        val evPkg = event.packageName?.toString().orEmpty()
+        if (evPkg == "cn.sduonline.isdu") {
+            com.phonework.grokbot.phone.CourseScheduleStore.onAccessibilityRoot(this, evPkg) { rootInActiveWindow }
+        }
     }
 
     /** 窗口切换：类名是 Activity 的（问 PackageManager，结果记下来不再问），就是换了界面（和 GKD 认 Activity 的办法一样）。 */
@@ -433,6 +437,12 @@ class V0Service : AccessibilityService() {
             "screen" -> out = Sys.screen(this)
             "close_app" -> closeApp(req, screen, out)
             "alarm" -> out = Sys.nextAlarm(this)
+            "set_alarm" -> out = Sys.setSystemClockAlarm(
+                this,
+                req.optInt("hour", -1),
+                req.optInt("minute", -1),
+                req.optString("label", "").trim(),
+            )
             "log" -> out = serviceLog?.command(req) ?: JSONObject().put("ok", false).put("error", "日志没起来")
             "data" -> {
                 out = serviceLog?.dataCommand(req) ?: JSONObject().put("ok", false).put("error", "日志没起来")

@@ -27,6 +27,7 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -135,7 +136,7 @@ def _pick_free_port() -> int:
         return int(s.getsockname()[1])
 
 
-from .browser_actions import BrowserActions, NetworkLog, marks
+from .browser_actions import BrowserActions, NetworkLog, READ_PAGE_JS, marks
 
 
 FIND_ELEMENT_XY_JS = """(rawSelector) => {
@@ -640,6 +641,24 @@ def detect_blocker(page: dict) -> str | None:
     return None
 
 
+def login_confirmed(start_url: str, page: dict) -> bool:
+    """Require positive account controls on the login site, never just a missing QR."""
+    before, after = urlsplit(start_url), urlsplit(page.get("url") or "")
+    if not before.hostname or before.scheme not in ("http","https") or before.scheme != after.scheme:
+        return False
+    mail = all(h=="mail.qq.com" or h.endswith(".mail.qq.com") for h in (before.hostname,after.hostname or ""))
+    if before.netloc != after.netloc and not (mail and after.scheme=="https"):
+        return False
+    if not page.get("ok",True) or page.get("detected_blocker") or detect_blocker(page):
+        return False
+    controls = {re.sub(r"[\s()（）\d]+$", "", e.get("label","").strip().lower())
+                for e in page.get("elements",[]) if e.get("visible") and not e.get("disabled")
+                and e.get("tag") not in ("input","textarea","editor")}
+    if mail and {"收件箱","写信","已发送"} <= controls:
+        return True
+    return bool(controls.intersection({"退出登录","退出登录账号","安全退出","log out","sign out","logout"}))
+
+
 class PersistentCloudBrowser(BrowserActions):
     """Manages a single persistent Chromium context shared by all Bots (Playwright or Native CDP)."""
 
@@ -764,6 +783,7 @@ class PersistentCloudBrowser(BrowserActions):
                 launch_kwargs: dict[str, Any] = {
                     "user_data_dir": str(self.profile_dir),
                     "headless": self.headless,
+                    "chromium_sandbox": os.getenv("GROKBOT_PRIVATE") == "1",
                     "viewport": {"width": self.VIEWPORT_W, "height": self.VIEWPORT_H},
                     "locale": "zh-CN",
                     "timezone_id": "Asia/Shanghai",
@@ -862,6 +882,14 @@ class PersistentCloudBrowser(BrowserActions):
                 await self._cdp.navigate(target)  # type: ignore[union-attr]
             await self._sync_meta()
             return {"ok": True, "url": self._last_url, "title": self._last_title}
+
+    async def login_probe(self, run_id: str, start_url: str, surface: str) -> bool:
+        """Read only this bot's visible controls; no screenshots, model calls or input."""
+        if not self.is_running or self.handoff.human_active or self.surface_id != surface:
+            return False
+        async with self.handoff.agent_action(run_id):
+            page = await self._js(f"({READ_PAGE_JS})(3000)")
+            return bool(page and self.surface_id == surface and login_confirmed(start_url,page))
 
     async def agent_read_page(self, run_id: str, max_chars: int = 8000) -> dict[str, Any]:
         async with self.handoff.agent_action(run_id):

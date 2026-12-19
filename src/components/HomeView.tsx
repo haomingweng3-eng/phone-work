@@ -275,13 +275,14 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 className="apple-press-row flex w-full items-center gap-3.5 rounded-[18px] px-2 py-2.5 text-left"
               >
                 <BotAvatar
+                  appearance={bot.appearance}
                   shape={bot.shape}
                   color={bot.color}
                   size={44}
                   eyeTilt={bot.eyeTilt}
                   isPrimary={bot.isPrimary}
                   status={bot.status}
-                  animate={false}
+                  animate={bot.status !== 'idle'}
                 />
 
                 <div className="min-w-0 flex-1">

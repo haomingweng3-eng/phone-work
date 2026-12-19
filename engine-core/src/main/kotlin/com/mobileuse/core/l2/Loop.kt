@@ -282,8 +282,11 @@ class Loop(
                             rec["view"] = view
                         }
                     }
+                    val selfNote = if (current == "com.phonework.grokbot") {
+                        "当前停在助手自己的聊天界面，屏幕上的「正在手机上执行…」是助手状态提示而不是目标 App 正在加载；不要 wait，请直接用 open_app 打开目标 App 或使用 set_alarm。"
+                    } else null
                     r = call("l2", model, Prompts.build(goal, history, if (needTree || view == "tree+shot") screen else null,
-                        if (mode != "tree" || fallback != null) png else null, view, context = ctx, skills = usable))
+                        if (mode != "tree" || fallback != null) png else null, view, note = selfNote, context = ctx, skills = usable))
                 }
                 time(rec).putAll(mapOf("model_ttft" to r.ttft, "model_ttfat" to r.ttfat, "model_total" to r.total))
                 rec["output"] = r.text
@@ -461,7 +464,7 @@ class Loop(
                 val (act3, adjusted) = Safety.adjust(action, pkg, screen)
                 action = act3
                 val seen = screen?.describe() ?: md5(png!!)
-                val act = PyJson.dumps(action, sortKeys = true)
+                val act = PyJson.dumps(action.filterKeys { it != "memo" }, sortKeys = true)
                 val key = seen + "\u0000" + act
                 repeats[key] = (repeats[key] ?: 0) + 1
                 // 同一个动作要做第 3 次，前两次屏幕都没变化
@@ -513,6 +516,13 @@ class Loop(
                     break
                 }
                 time(rec)["execute"] = secs(te)
+                val memo = (action["memo"] as? String)?.trim().orEmpty()
+                if (memo.isNotEmpty()) {
+                    rec["note"] = "${rec["note"]}（记录：$memo）"
+                } else if (action["action"] in listOf("open_app", "home", "back") && screen != null) {
+                    val digest = screenDigest(screen)
+                    if (digest.isNotEmpty()) rec["note"] = "${rec["note"]}（离开前屏幕关键信息：$digest）"
+                }
                 if (rec["backup"] != null && r.model == backup) rec["note"] = "${rec["note"]}（这一步主力出错，是备用模型 $backup 看控件列表做的）"
                 history.add(action to rec["note"] as String)
 
@@ -596,12 +606,26 @@ class Loop(
     private var lastModel: Int? = null
 
     /** 调一次模型，记进日志的 models（role 是 l2 / verify / pay_check / verify_order / backup）。 */
-    private fun call(role: String, name: String, messages: List<Msg>): LlmResult {
-        val r = llm.chat(name, messages)
+    private fun call(role: String, name: String, messages: List<Msg>, maxTokens: Int? = null): LlmResult {
+        val r = llm.chat(name, messages, maxTokens = maxTokens)
         lastModel = log?.model(ModelCall(role, name, ms = r.total?.let { Math.round(it * 1000) }, ttft = r.ttft?.let { Math.round(it * 1000) },
             tok = Tok(r.inputTokens, r.cachedTokens, r.outputTokens, r.reasoningTokens), cost = r.cost, ok = r.error == null,
             err = r.error?.take(500), out = r.text))
         return r
+    }
+
+    private fun screenDigest(screen: Screen): String {
+        val seen = LinkedHashSet<String>()
+        for (e in screen.elements) {
+            val raw = (e.names + listOfNotNull(e.desc.ifEmpty { null }))
+                .joinToString(" ") { it.replace(Regex("\\s+"), " ").trim() }
+                .trim()
+            if (raw.length in 2..80 && !raw.startsWith("第 ") && raw !in listOf("主页", "课表", "消息", "展开", "帮助")) {
+                seen.add(raw)
+                if (seen.size >= 8) break
+            }
+        }
+        return seen.joinToString(" | ").take(180)
     }
 
     private fun obj(text: String): Map<String, Any?>? = try {
@@ -612,7 +636,7 @@ class Loop(
 
     /** 模型说做完了：让复核模型看最后一屏。回 (通过没有, 理由, 调用结果)。复核本身出错、输出看不懂按通过算。 */
     private fun verifyDone(goal: String, history: List<Pair<Map<String, Any?>?, String>>, jpeg: ByteArray?, message: String): Triple<Boolean, String, LlmResult> {
-        val r = call("verify", verifier!!, Prompts.buildVerify(goal, history, jpeg, message, now()))
+        val r = call("verify", verifier!!, Prompts.buildVerify(goal, history, jpeg, message, now()), maxTokens = 1024)
         if (r.error != null) return Triple(true, "复核出错，按通过算：${r.error}", r)
         val o = obj(r.text) ?: return Triple(true, "复核的输出看不懂，按通过算：${r.text.take(80)}", r)
         return Triple(o["ok"] != false, Py.str(o["reason"] ?: ""), r)
@@ -702,7 +726,7 @@ class Loop(
         const val NO_EFFECT_MAX = 0.15
         const val GATE_WAIT = 3.0
         const val GUARDED_WAIT = 12.0
-        val SETTLE = mapOf<Any?, Pair<Double, Double>>("open_app" to (1.0 to 3.0), "wait" to (0.0 to 1.0))
+        val SETTLE = mapOf<Any?, Pair<Double, Double>>("open_app" to (1.0 to 3.0), "wait" to (0.0 to 1.0), "set_alarm" to (0.0 to 0.3))
         val SETTLE_DEFAULT = 0.2 to 2.0
         const val SNAP_DIST = 0.12
         const val SAME_PAGE = 0.6

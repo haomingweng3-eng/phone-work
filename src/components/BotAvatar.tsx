@@ -2,7 +2,11 @@ import React, { useId } from 'react'
 import { Star } from 'lucide-react'
 import type { BotShape, BotStatus } from '../types'
 
+import { OceanAvatar, type MotionState } from './OceanAvatar'
+
 interface BotAvatarProps {
+  appearance?: import('../types').Bot['appearance']
+  motion?: MotionState
   shape: BotShape
   color: string
   size?: number
@@ -139,6 +143,7 @@ function renderShapePath(shape: BotShape, fill: string, stroke?: string) {
 export const BotAvatar: React.FC<BotAvatarProps> = ({
   shape,
   color,
+  appearance, motion,
   size = 44,
   eyeTilt = 0,
   isPrimary = false,
@@ -157,6 +162,7 @@ export const BotAvatar: React.FC<BotAvatarProps> = ({
       className={`relative inline-flex shrink-0 items-center justify-center select-none ${className}`}
       style={{ width: size, height: size }}
     >
+      {appearance && <OceanAvatar look={appearance} state={motion ?? (status === 'needs_attention' ? 'waiting' : status ?? 'idle')} quiet={!animate || (!motion && status === 'idle')} />}
       <svg
         viewBox="0 0 80 80"
         width={size}

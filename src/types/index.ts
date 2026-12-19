@@ -69,6 +69,9 @@ export interface ComputerStep {
 }
 
 export interface AttachmentItem {
+  latestVersion?: number
+  seriesId?: string
+  version?: number
   id: string
   name: string
   kind: 'image' | 'pdf' | 'spreadsheet' | 'code' | 'doc'
@@ -101,6 +104,7 @@ export interface ChatMessage {
   skillDraft?: SkillDraft
   approvalCard?: ApprovalCardData
   secureStoreCard?: SecureStoreCardData
+  cards?: unknown[]
   attachments?: AttachmentItem[]
   isLiveComputerLink?: boolean
 }
@@ -120,7 +124,21 @@ export interface BotComputerState {
   takeoverReason?: string
 }
 
+export interface Look {
+  version: 1
+  family: 'ocean'|'openbot'
+  avatar_id: string
+  body_color: string
+  eye_color: string
+  auto_eyes: boolean
+  energy: number
+  expression: 'plain'|'happy'|'calm'
+  follow: boolean
+}
+
 export interface Bot {
+  appearance?: Look | null
+  revision?: number
   id: string
   name: string
   shape: BotShape

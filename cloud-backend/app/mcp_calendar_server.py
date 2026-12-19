@@ -87,7 +87,7 @@ def calendar_export_ics(event_id: str) -> dict:
         return dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
     lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//GrokBot//Calendar//ZH", "BEGIN:VEVENT",
-             "UID:" + _escape(event_id) + "@grokbot.local", "DTSTAMP:" + utc(datetime.now(timezone.utc)),
+             "UID:orca-" + _escape(event_id) + "@grokbot.local", "DTSTAMP:" + utc(datetime.now(timezone.utc)),
              "DTSTART:" + utc(_date(row["start_iso"])), "DTEND:" + utc(_date(row["end_iso"])),
              "SUMMARY:" + _escape(row["title"]), "LOCATION:" + _escape(row["location"]),
              "DESCRIPTION:" + _escape(row["notes"]), "END:VEVENT", "END:VCALENDAR", ""]

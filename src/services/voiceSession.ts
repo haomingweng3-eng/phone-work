@@ -72,7 +72,7 @@ export class VoiceSession {
     if (this.closed || this.muted) return
     if (!cloudClient.isConfigured()) return this.show('paused', '请先在设置中连接云端电脑')
     const generation = ++this.micGeneration
-    this.show('listening', '请说话…')
+    this.show('paused', '正在准备麦克风…')
     try {
       const ready = await bounded(2500, unifiedBridge.beginVoiceCall()).catch(() => false)
       if (this.closed || this.muted || generation !== this.micGeneration) return
@@ -104,6 +104,7 @@ export class VoiceSession {
         if (generation === this.micGeneration && ctx.state === 'suspended') this.onPause()
       }
       await bounded(3000, ctx.resume())
+      if (!this.closed && !this.muted && generation === this.micGeneration) this.show('listening', '请说话…')
     } catch {
       if (this.closed || generation !== this.micGeneration) return
       this.useDictation()

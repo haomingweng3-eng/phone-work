@@ -4,11 +4,15 @@ import type { Bot, BotShape } from '../types'
 import { triggerHaptic, useSheetDrag } from '../utils/appleMotion'
 import { BOT_COLOR_PALETTE, BOT_SHAPES, BotAvatar } from './BotAvatar'
 
+import { LookPicker, type MotionState } from './OceanAvatar'
+
 interface BotEditorModalProps {
   mode: 'create' | 'edit'
   bot?: Bot
   onClose: () => void
   onSave: (data: {
+    appearance: Bot['appearance']
+    revision: number
     name: string
     shape: BotShape
     color: string
@@ -30,6 +34,9 @@ export const BotEditorModal: React.FC<BotEditorModalProps> = ({
   onDelete,
   onOpenComputer,
 }) => {
+  const [appearance, setAppearance] = useState(bot?.appearance ?? null)
+  const [previewPose, setPreviewPose] = useState<MotionState>('idle')
+  const [revision] = useState(bot?.revision ?? 0)
   const [name, setName] = useState(bot?.name || '')
   const [shape, setShape] = useState<BotShape>(bot?.shape || 'cloud')
   const [color, setColor] = useState(bot?.color || '#7B4CE2')
@@ -55,6 +62,7 @@ export const BotEditorModal: React.FC<BotEditorModalProps> = ({
     triggerHaptic(10)
     const finalName = name.trim() || '新机器人'
     onSave({
+      appearance, revision,
       name: finalName,
       shape,
       color,
@@ -114,6 +122,7 @@ export const BotEditorModal: React.FC<BotEditorModalProps> = ({
           {/* Live Avatar Preview */}
           <div className="flex flex-col items-center">
             <BotAvatar
+              appearance={appearance} motion={previewPose}
               shape={shape}
               color={color}
               size={76}
@@ -210,7 +219,8 @@ export const BotEditorModal: React.FC<BotEditorModalProps> = ({
               <div className="apple-caption mb-2.5 text-[12.5px] font-semibold text-black/48">
                 外观形状
               </div>
-              <div className="grid grid-cols-6 gap-2">
+              <LookPicker look={appearance} change={setAppearance} pose={previewPose} onPoseChange={setPreviewPose} />
+              {!appearance && <div className="grid grid-cols-6 gap-2">
                 {BOT_SHAPES.map((s) => (
                   <button
                     key={s.id}
@@ -233,7 +243,7 @@ export const BotEditorModal: React.FC<BotEditorModalProps> = ({
                     />
                   </button>
                 ))}
-              </div>
+              </div>}
             </div>
           </div>
 

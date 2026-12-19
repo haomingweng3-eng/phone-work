@@ -72,6 +72,9 @@ def thumbnail(path):
         return "data:image/jpeg;base64,"+base64.b64encode(buf.getvalue()).decode()
 
 
+CART = re.compile(r"加入购物车|加购物车|加购|放入购物车|add\s*to\s*(?:cart|basket)", re.I)
+SHOPPING = re.compile(r"购物车|加购|购买|付款|支付|下单|商品|checkout|add to cart", re.I)
+PAGE_FAULT = re.compile(r"页面(?:开(?:了)?小差|走丢了|加载失败)|系统繁忙请稍后再试")
 SUBMIT = re.compile(r"提交|登记|报名|下单|支付|付款|(?<!已)发送|发布|删除|确认购买|submit|checkout|purchase|\bsend\b",re.I)
 NEGATIVE = re.compile(r"失败|必填|未通过|缺少|库存不足|出错|被拒|未成功|未能发送|未发送成功|发送异常|退信|收件人.{0,15}(?:格式错误|地址错误|无效)|failed|invalid|required field",re.I)
 POSITIVE = re.compile(r"(?<!未)成功|回执(?:号|编号)\s*[:：]?\s*[A-Za-z0-9]+|已(?:登记|提交|报名|受理|支付|完成)|confirmed|succeeded",re.I)
@@ -123,10 +126,11 @@ class DeliveryVerifier:
         self.last_read = None
         self.unchanged_reads = 0
         self.submission = None
+        self.page_fault = False
 
     def intent(self, tool, args, result=None):
         activation = (result or {}).get("activation")
-        if activation in ("submit","send"):
+        if activation in ("submit","send","cart"):
             return activation
         if activation == "edit":
             return ""
@@ -164,6 +168,8 @@ class DeliveryVerifier:
                     label = literal[1]
             if re.fullmatch(r"(?:确认|立即)?发送(?:邮件|消息)?(?:[(（][^()（）]*[)）])?|发邮件|发信|[#.]?send(?:mail|message)?",label,re.I):
                 return "send"
+            if CART.fullmatch(label):
+                return "cart"
             if re.fullmatch(r"(?:确认|立即)?(?:提交|登记|报名|下单|支付|付款|发布|删除|购买)(?:表单|订单|申请|信息)?|[#.]?(?:submit|checkout|purchase)",label,re.I):
                 return "submit"
             return ""
@@ -171,10 +177,15 @@ class DeliveryVerifier:
             return ""
         if re.search(r"发送|发邮件|发信|\bsend\b",target,re.I):
             return "send"
+        if CART.search(target):
+            return "cart"
         return "submit" if SUBMIT.search(target) else ""
 
     def prevent(self, tool, args, request):
         action = self.submission
+        if self.page_fault and SHOPPING.search(request) and (
+                self.intent(tool,args) or tool in ("browser_auto_task","browser_click","browser_press_key")):
+            return True
         if not action:
             return False
         if action["kind"]!="send" and action["status"]=="failed" and not re.search("不要重试|别重试|只.{0,4}一次",request):
@@ -209,6 +220,9 @@ class DeliveryVerifier:
         if tool!="browser_read_page" or not result.get("ok",True):
             return
         self.page = _lines(result)
+        if PAGE_FAULT.search(str(result.get("title",""))+"\n"+"\n".join(self.page)):
+            self.page_fault = True
+            result["next_step"] = "页面异常，未核实结果。停止购买和提交，只报告可确认的事实。"
         self.elements = [x for x in result.get("elements",[]) if isinstance(x,dict)]
         signature = _digest((result.get("url"),sorted(self.page),self.elements))
         self.unchanged_reads = self.unchanged_reads+1 if self.last_read == signature else 0
@@ -225,7 +239,12 @@ class DeliveryVerifier:
         action["reads"] += 1
         fresh = "\n".join(sorted(self.page - action["before"]))
         positive = SENT if action["kind"]=="send" else POSITIVE
-        if NEGATIVE.search(fresh):
+        if action["kind"] != "send" and (PAGE_FAULT.search(fresh) or (self.page_fault and action["kind"] == "cart")):
+            status = "unknown"
+        elif action["kind"] == "cart":
+            status = "confirmed" if re.search(r"已(?:成功)?加入购物车|加购成功|added to cart", fresh, re.I) and not (
+                NEGATIVE.search(fresh) or UNKNOWN.search(fresh)) else "unknown"
+        elif NEGATIVE.search(fresh):
             status = "failed"
             if action["kind"]=="send" and re.search(r"收件人.{0,15}(?:格式错误|地址错误|无效)",fresh):
                 action["invalid_recipient"] = True
@@ -251,7 +270,7 @@ class DeliveryVerifier:
         if action["status"] == "failed":
             return "页面提示操作失败，已停止重试。请检查填写内容或页面上的错误提示。"
         if action["kind"] == "send":
-            return "已尝试发送，但页面没有返回明确的发送结果。为避免重复发送，请先查看“已发送”记录。"
+            return "未收到邮箱回执，无法确定是否已发送。没有重发。"
         return "已尝试提交，但页面没有返回明确结果。为避免重复提交，请先核对网站记录。"
 
     def record(self, tool, args, result, files):
@@ -317,6 +336,10 @@ class DeliveryVerifier:
         self.missing_formats.difference_update(Path(a["name"]).suffix.lower() for a in accepted)
         if self.missing_formats:
             raise PlannerError("invalid_artifact","未重新交付修复后的文件 "+", ".join(sorted(self.missing_formats)))
+        if self.page_fault and SHOPPING.search(request) and (
+                _claims_completion(reply) or re.search(r"已(?:经)?(?:加入购物车|加购|付款|下单|购买)",reply)
+                or not re.search(r"未核实|未确认|无法|不能确认|不确定|开小差|页面异常",reply)):
+            raise PlannerError("unverified_action","购物页面异常，无法确认操作结果。请先核对网站记录。","partial")
         self.runner._verify_delivery(request,reply,artifacts,steps,evidence)
         pending = [s["title"] for s in (ctx.plan_board or {}).get("steps",[]) if s["status"]!="done"]
         missing = [title for title in pending if not _explained(title,reply)]

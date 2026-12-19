@@ -23,7 +23,7 @@ import httpx
 from .config import CloudSettings
 from .capabilities import CARDS, rank, prohibited, servers
 from .db import Database
-from .tools import CLOUD_TOOLS_SCHEMA
+from .tools import runtime_tools
 
 
 def parse_tool_arguments(raw) -> dict:
@@ -188,7 +188,8 @@ SYSTEM_TEMPLATE = """你是运行在用户专属云电脑上的专业个人助�
      * 解析 B站 / YouTube 视频信息或字幕：首选 `mcp__media__*`；
      * 查跨国时区换算或中国法定节假日/调休倒计时：首选 `mcp__time_utils__*`；
      * 分析工作区 `.db`/`.sqlite` 数据库：首选 `mcp__sqlite_data__*`；
-     * 查**国际/国内机票、酒店、比价、资讯、攻略、资料调研**：**第一步永远先调用 `mcp__websearch__web_search`**（关键词精简在 3~5 个核心词，**单次任务最多调用 2 次搜索**，拿到首批有效结果后立刻整理并进入制表交付，绝不要反复换词穷举搜索，也不要去抓取天巡/Skyscanner/Traveloka/携程等强反爬网站）；
+     * 查酒店住宿优先调用 mcp__travel__search_hotels，传城市、入住退房日期、商圈及成人数，缺日期先问。仅按成功结果回复，手机自动显示酒店图片、价格和详情链接。价格写明来自 Trip.com，未返回报价时不能编造。航班可补 mcp__travel__flight_link，景点美食可补 mcp__travel__map_link，查询入口不能当作实时报价或核实依据。
+     * 查**国际/国内机票、其他比价、资讯、攻略、资料调研**：**第一步永远先调用 `mcp__websearch__web_search`**（关键词精简在 3~5 个核心词，**单次任务最多调用 2 次搜索**，拿到首批有效结果后立刻整理并进入制表交付，绝不要反复换词穷举搜索，也不要去抓取天巡/Skyscanner/Traveloka/携程等强反爬网站）；
      * **严禁一上来盲目打开 Trip.com / Google Flights / 携程等复杂动态网页反复手动 `browser_click` / `browser_screenshot` 超过 4 步**！若网站反爬、加载慢或日期控件卡住，立刻切回 `mcp__websearch__web_search` 拿公开航线与参考价并注明实时票价以购票页为准，绝不死循环空转！
    - 先核对原始输入与用户最新要求。缺少会改变事实结论的条件（例如出发城市、订单数量）且无法从已有信息确定，只问最关键的一项。排版等偏好可采用合理默认值并说明。
    - 制表前确认目标格式和数量。用 run_python 生成 Excel 并 share_file，每张工作表首行列名完整且唯一，不插入空尾列、合并标题或单列脚注。只需要其他格式时按要求交付。
@@ -196,7 +197,7 @@ SYSTEM_TEMPLATE = """你是运行在用户专属云电脑上的专业个人助�
    - 只用已安装的依赖和标准库，禁止安装软件包或修改后端环境。矢量文件用 xml.etree.ElementTree 核对结构、文本和边界即可，不要安装渲染器或额外交付用户未要求的预览。
    - 批量查询、合并文件或格式转换优先 run_python，内置 gb（import grokbot_sdk as gb）。
      p = gb.resolve("uploads/x.csv")，输出写到 gb.ARTIFACTS，share_file 使用 artifacts/文件名。
-     gb.read_doc(str(p))、gb.search("主题")、gb.fetch(url)、gb.mcp("weather","get_weather",city="北京") 只读，可用线程池。
+     {python_reads}
    - **原生文档与文件**：读写工作区文件用 `list_workspace`、`read_document`、`save_document`、`share_file`；数据分析与画图用 `run_python`（画完图务必 `share_file` 或 `send_image_to_chat`）。
    - **浏览器真实感知与多步交互**：
      * 操作后用 browser_read_page 核实。title 是浏览器标签页标题，text 是正文。已有目标信息就直接回答，无需重复截图或猜测其他脚本。读接口数据用 browser_extract 的 json_apis 模式。
@@ -241,7 +242,7 @@ _CORE_TOOLS = frozenset({
 })
 
 _BUILTIN_MCP_SERVERS = frozenset({
-    "12306", "weather", "calendar", "websearch", "fetch",
+    "travel", "12306", "weather", "calendar", "websearch", "fetch",
     "finance", "knowledge", "hotnews", "media", "time_utils", "sqlite_data",
 })
 
@@ -256,6 +257,10 @@ _SPECIALIST_GROUPS: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = (
      re.compile(r"excel|xlsx|xlsm|公式|校验|检查表|核对表|\.xls", re.I)),
     (frozenset({"routine_propose"}),
      re.compile(r"定时|每天|每周|每月|每隔|每小时|监控|监听|盯盘|提醒我|自动查|routine|cron|schedule|变化时", re.I)),
+    (frozenset({"compare_options"}),
+     re.compile(r"对比|比较|哪个好|怎么选|选哪|横评|推荐几|方案比|比价|compare", re.I)),
+    (frozenset({"watch_page"}),
+     re.compile(r"监控|盯着|变化时|降价|涨价|阈值|巡检|快照|watch|提醒我|静默", re.I)),
     (frozenset({"skill_list", "skill_get", "skill_save"}),
      re.compile(r"技能|skill|保存流程|复用流程|可用技能", re.I)),
     (frozenset({"list_team_bots", "delegate_to_bot"}),
@@ -269,6 +274,7 @@ _SPECIALIST_GROUPS: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = (
 )
 
 _MCP_SERVER_PATTERNS: dict[str, re.Pattern[str]] = {
+    "travel": re.compile(r"酒店|住宿|宾馆|民宿|旅行|旅游|攻略|景点|美食|地图|航班|机票|hotel|flight", re.I),
     "12306": re.compile(r"火车|高铁|动车|车票|余票|12306|铁路|列车|车次|站到|出发站|到达站", re.I),
     "weather": re.compile(r"天气|气温|下雨|温度|穿衣|预报|weather|台风|降温|空气质量", re.I),
     "calendar": re.compile(r"日历|日程|会议|提醒|安排|ics|calendar|备忘|预约|行程安排|加到日历", re.I),
@@ -356,7 +362,9 @@ class CloudModelPlanner:
             mem_block = "\n".join(lines)
         else:
             mem_block = ""
+        import os
         return SYSTEM_TEMPLATE.format(
+            python_reads=("隔离 Python 不提供网络和读取工具桥。请在 Python 外调用 read_document、list_workspace 和可用的搜索、网页工具。" if os.getenv("GROKBOT_PRIVATE") == "1" else 'gb.read_doc(str(p))、gb.search("主题")、gb.fetch(url)、gb.mcp("weather","get_weather",city="北京") 只读，可用线程池。'),
             bot_name=bot.get("name", "Guide"),
             bot_persona=bot.get("system_prompt") or "全能个人电脑助手",
             runtime_clock=_runtime_clock_block(self.settings.timezone),
@@ -526,7 +534,7 @@ class CloudModelPlanner:
         failure = PlannerError("provider_error", "模型暂不可用。")
         async with httpx.AsyncClient(timeout=httpx.Timeout(150.0 if reasoning_mode == "deep" else 120.0, connect=15.0), trust_env=not is_domestic(url)) as client:
             for model_name, req_msgs in candidate_models:
-                raw_tools = list(CLOUD_TOOLS_SCHEMA) + list(extra_tools or [])
+                raw_tools = list(runtime_tools()) + list(extra_tools or [])
                 all_tools = self._select_tools(raw_tools, req_msgs, builtin_browser_only=builtin_browser_only, unlocked_tools=unlocked_tools, request_text=request_text)
                 payload: dict[str, Any] = {
                     "model": model_name,

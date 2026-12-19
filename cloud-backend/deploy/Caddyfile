@@ -1,0 +1,30 @@
+{
+    admin off
+    auto_https disable_redirects
+    servers {
+        protocols h1 h2
+    }
+}
+{$PW_DOMAIN} {
+    bind {$PW_IP}
+    request_body {
+        max_size 105MB
+    }
+    @api path /api/* /zivora-api/*
+    handle @api {
+        reverse_proxy 127.0.0.1:18870 {
+            flush_interval -1
+        }
+    }
+    redir /grok /grok/ 308
+    handle_path /grok/* {
+        root * /opt/phonework/current/desktop
+        encode zstd gzip
+        @versioned path_regexp versioned ^/assets/.+-[a-zA-Z0-9_-]{8}\.(js|css|woff2)$
+        header @versioned Cache-Control "private, max-age=604800, immutable"
+        header ?Cache-Control "private, no-cache"
+        header X-Content-Type-Options nosniff
+        file_server
+    }
+    respond 404
+}

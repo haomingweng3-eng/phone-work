@@ -1,5 +1,6 @@
 """Portable core-data backup. Archives contain the vault key: store offline and keep private."""
 import argparse
+import re
 import hashlib
 import json
 import os
@@ -133,6 +134,40 @@ def backup(root, workspace, output):
         result = output / datetime.now().strftime("phonework-%Y%m%d-%H%M%S-%f.zip")
         package.rename(result)
         return result
+
+
+def release_snapshot(root, workspace, release):
+    """Under the workstation lock, before migration. Publish only verified snapshots."""
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,48}", release):
+        raise ValueError("Invalid release")
+    output = root.parent / "backups"
+    output.mkdir(mode=0o700, exist_ok=True)
+    target = output / release
+    if (target / "verified.json").is_file():
+        return
+    with tempfile.TemporaryDirectory(dir=output) as temp:
+        stage = Path(temp)
+        archive = backup(root, workspace, stage)
+        with tempfile.TemporaryDirectory(dir=stage) as verify:
+            unpack(archive, Path(verify))
+        manifest = {archive.name: digest(archive)}
+        for name, source in (("uploads", root / "uploads"), ("workspace", workspace),
+                             ("watch", root / "watch")):
+            if not source.exists():
+                continue
+            regular(source)
+            for path in source.rglob("*"):
+                if regular(path).is_dir():
+                    continue
+                rel = Path(name) / path.relative_to(source)
+                dest = stage / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, dest)
+                manifest[rel.as_posix()] = digest(path)
+                if digest(dest) != manifest[rel.as_posix()]:
+                    raise ValueError("Backup copy mismatch")
+        (stage / "verified.json").write_text(json.dumps(manifest), encoding="utf8")
+        stage.rename(target)
 
 
 def unpack(archive, stage):

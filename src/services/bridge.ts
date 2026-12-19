@@ -17,6 +17,7 @@ export interface RouteDispatchResponse {
   reason: string
   targetBotId: string
   subtasks?: RouteSubtask[]
+  steps?: { id: string; label: string; detail?: string; status: 'done' | 'running' | 'error' }[]
   phonePlanPreview?: {
     appName: string
     steps: string[]
@@ -46,7 +47,16 @@ export interface NativePhoneStatus {
   confirmPolicy: 'ASK_EVERY_TIME' | 'ONCE_PER_TASK' | 'ALWAYS_ALLOW'
 }
 
+export interface NoticeRules {
+  apps: { id: string; label: string }[]
+  selected: string[]
+  terms: string
+  access: boolean
+  post: boolean
+}
+
 interface MobileUseBridgeNativePlugin {
+  openHotel(options:{url:string,summary:string}):Promise<void>
   getStatus(): Promise<NativePhoneStatus>
   saveL2Config(options: {
     baseUrl?: string
@@ -68,7 +78,7 @@ interface MobileUseBridgeNativePlugin {
   openMobileUseSettings(): Promise<{ ok: boolean }>
   requestIgnoreBatteryOptimization(): Promise<{ ok: boolean; alreadyIgnored?: boolean }>
   openAppDetailsSettings(): Promise<{ ok: boolean }>
-  addListener(event: 'phoneProgress', handler: (msg: { command_id: string; status: PhoneStatus }) => void): Promise<{ remove(): Promise<void> }>
+  addListener(event: 'phoneProgress', handler: (msg: { command_id: string; status: PhoneStatus; detail?: string }) => void): Promise<{ remove(): Promise<void> }>
   dispatchText(options: { text: string; botId?: string; forcePhone?: boolean; command_id: string }): Promise<RouteDispatchResponse>
   wakeVoice(): Promise<{ ok: boolean }>
   transcribeOffline(options: { pcm: string }): Promise<{ text: string }>
@@ -83,6 +93,8 @@ interface MobileUseBridgeNativePlugin {
   stopCurrentTask(): Promise<{ ok: boolean }>
   injectSteer(options: { instruction: string }): Promise<{ ok: boolean }>
   resolveSafetyGate(options: { choice: 'allow_once' | 'allow_round' | 'cancel' }): Promise<{ ok: boolean }>
+  syncStationModel(): Promise<{ok:boolean}>
+  importantMessages(options: { op: 'get' | 'set' | 'open_access'; selected?: string[]; terms?: string }): Promise<NoticeRules>
   connection(options: { value?: string }): Promise<{value: string}>
   localChats(options: { value?: string }): Promise<{value?: string}>
   consumeInbound(): Promise<Inbound>
@@ -222,6 +234,15 @@ export type Inbound = {
 }
 
 export const unifiedBridge = {
+  async syncStationModel() { return (await MobileUseNative.syncStationModel()).ok },
+
+  async importantMessages(options: { op: 'get' | 'set' | 'open_access'; selected?: string[]; terms?: string }): Promise<NoticeRules> {
+    if (!this.isNativeAndroid()) {
+      return { apps: [], selected: [], terms: '截止、改期、取消、变更、紧急、务必、请确认、断网', access: false, post: false }
+    }
+    return MobileUseNative.importantMessages(options)
+  },
+
   async connection(value?: string) {
     return (await MobileUseNative.connection({ value })).value
   },
@@ -344,12 +365,12 @@ export const unifiedBridge = {
 
   async dispatch(text: string, currentBotId = 'bot-guide', forcePhone = false,
     commandId = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-'),
-    progress?: (status: PhoneStatus) => void): Promise<RouteDispatchResponse> {
+    progress?: (status: PhoneStatus, detail?: string) => void): Promise<RouteDispatchResponse> {
     if (this.isNativeAndroid()) {
       let listener: { remove(): Promise<void> } | undefined
       try {
         if (progress) listener = await MobileUseNative.addListener('phoneProgress', (msg) => {
-          if (msg.command_id === commandId) progress(msg.status)
+          if (msg.command_id === commandId) progress(msg.status, msg.detail)
         })
         const nativeRes = await MobileUseNative.dispatchText({ text, botId: currentBotId, forcePhone, command_id: commandId })
         return { ...nativeRes, source: 'native-android' }
@@ -570,4 +591,15 @@ export const unifiedBridge = {
       await MobileUseNative.stopCurrentTask().catch(() => {})
     }
   },
+}
+
+export function openHotelLink(event: {preventDefault():void}, url:string, summary:string) {
+  if (Capacitor.getPlatform() !== 'android') return
+  try {
+    const u = new URL(url)
+    if (u.origin !== 'https://hk.trip.com' || u.username || u.password ||
+      !['/hotels/detail/', '/hotels/list', '/hotels/list/searchresults'].includes(u.pathname)) return
+    event.preventDefault()
+    void MobileUseNative.openHotel({url:u.href,summary}).catch(()=>alert('暂时无法打开酒店详情，请稍后重试'))
+  } catch { return }
 }

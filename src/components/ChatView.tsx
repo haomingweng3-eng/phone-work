@@ -1,6 +1,6 @@
 import { MailCard, ProposalPreview, SecureStoreCard, SecureStoreSheet, TrialCard } from './WorkflowCards'
+const ResultCards = React.lazy(()=>import('./ResultCards'))
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { flushSync } from 'react-dom'
 import {
   ArrowLeft,
   ArrowUp,
@@ -66,7 +66,17 @@ async function compressImageIfNeeded(file: File): Promise<File> {
 
 export type SendResult = { ok: boolean; status: 'accepted' | 'failed' | 'unknown'; error?: string }
 
+function threadMotion(typing:boolean, steps:ChatMessage['computerSteps'], messages:ChatMessage[], terminal?:'done'|'blocked') {
+  if (typing && (steps?.some(s=>s.status==='waiting') ||
+      messages.some(m=>m.approvalCard?.status==='pending' || m.secureStoreCard?.status==='pending'))) return 'waiting'
+  if (typing) return steps?.length ? 'working' : 'thinking'
+  return terminal || 'idle'
+}
+
 interface ChatViewProps {
+  cropDraft?: {thread:string,file:File}
+  onCropConsumed?: ()=>void
+  library?: import('../types').LibraryFile[]
   bot: Bot
   phoneOnly?: boolean
   localSaveError?: boolean
@@ -221,6 +231,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   messages,
   isTyping,
   activeRunId,
+  library, cropDraft, onCropConsumed,
   activeSteps,
   partial,
   initialDraft,
@@ -238,6 +249,25 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onResolveApproval,
   onCreateAutomationFromChat,
 }) => {
+  const [terminal,signal] = useState<'done'|'blocked'>()
+  const currentRun = useRef(activeRunId)
+  currentRun.current = activeRunId
+  useEffect(()=>{
+    signal(undefined)
+    let timer = 0
+    const finish = (event:Event)=>{
+      const {id,tid,type} = (event as CustomEvent).detail
+      if (tid !== threadId || !currentRun.current || currentRun.current !== id) return
+      currentRun.current = null
+      clearTimeout(timer)
+      if (type==='run.cancelled' || document.hidden) return
+      signal(type==='run.failed'?'blocked':'done')
+      timer=window.setTimeout(()=>signal(undefined),1800)
+    }
+    window.addEventListener('pw-terminal',finish)
+    return ()=>{ clearTimeout(timer); window.removeEventListener('pw-terminal',finish) }
+  },[threadId])
+  useEffect(()=>{ if (activeRunId) signal(undefined) },[activeRunId])
   const [input, setInput] = useState(initialDraft || '')
   const [targetMode, setTargetMode] = useState<ChatTargetMode>(defaultTargetMode)
   const [showPlusSheet, setShowPlusSheet] = useState(false)
@@ -251,6 +281,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [capturingQrMsgId, setCapturingQrMsgId] = useState<string | null>(null)
   const [isDictating, setIsDictating] = useState(false)
   const [dictationHint, setDictationHint] = useState<string | null>(null)
+  useEffect(()=>{
+    if (!cropDraft || threadId !== cropDraft.thread || phoneOnly) return
+    setPendingFiles(prev=>prev.includes(cropDraft.file)?prev:[...prev,cropDraft.file])
+    setTargetMode('computer')
+    onCropConsumed?.()
+  },[cropDraft,threadId,phoneOnly,onCropConsumed])
   const [pendingFiles, setPendingFiles] = useState<File[]>([])
   const voiceSeq = useRef(0)
   const dictating = useRef(false)
@@ -312,6 +348,28 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const compressed = useRef(new WeakMap<File, File>())
   const [busy, setBusy] = useState(false)
   const [sendError, setSendError] = useState('')
+  useEffect(() => {
+    if (!threadId || phoneOnly) return
+    let disposed = false
+    void (async () => {
+      const box = await cloudClient.pending(threadId)
+      const turn = await box.get()
+      if (!turn || disposed || sending.current || retry.current) return
+      if (turn.submitted) {
+        const ack = await cloudClient.receipt(threadId, turn.nonce).catch(() => null)
+        if (disposed || sending.current || retry.current) return
+        if (ack?.message_id) { await box.clear(); return }
+      }
+      if (inputRef.current?.value || initialDraft) return
+      turn.files.forEach(file => compressed.current.set(file,file))
+      retry.current = {id:turn.nonce, text:turn.text, files:turn.files, mode:'computer'}
+      setTargetMode('computer')
+      setInput(turn.text)
+      setPendingFiles(prev=>[...turn.files,...prev.filter(f=>!turn.files.includes(f))])
+      setSendError('上次发送待核对，重试时先查回执')
+    })().catch(() => { if (!disposed) setSendError('待发记录读取失败') })
+    return () => { disposed = true }
+  }, [threadId, phoneOnly, initialDraft])
 
   const handleSubmit = async (e?: React.FormEvent, prompt?: string) => {
     e?.preventDefault()
@@ -345,10 +403,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
       const result = await onSendMessage(finalText, filesToSend, targetMode, retry.current?.id)
       if (result.ok && result.status === 'accepted') {
         retry.current = null
-        flushSync(() => {
-          setInput((current) => current.startsWith(snapshot) ? current.slice(snapshot.length) : current)
-          setPendingFiles((current) => current.filter((file) => !pendingFiles.includes(file)))
-        })
+        setInput((current) => current.startsWith(snapshot) ? current.slice(snapshot.length) : current)
+        setPendingFiles((current) => current.filter((file) => !pendingFiles.includes(file)))
         if (phoneOnly) inputRef.current?.blur()
       } else {
         if (result.status === 'failed') retry.current = null
@@ -437,6 +493,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
           className="apple-press flex flex-col items-center"
         >
           <BotAvatar
+            appearance={bot.appearance} motion={threadMotion(isTyping,activeSteps,messages,terminal)}
             shape={bot.shape}
             color={bot.color}
             size={48}
@@ -596,6 +653,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     <div className="max-w-[89%] min-w-0 space-y-2.5">
                       <div className="apple-bubble-bot overflow-hidden break-words rounded-[22px] rounded-bl-[7px] px-4 py-3.5 text-[15.5px] leading-[1.6] text-black/90">
                         <ChatMarkdown text={msg.content} />
+
+                        {(!!msg.attachments?.length || !!msg.cards?.length) && localStorage.getItem('pw.cards') !== 'off' &&
+                          <React.Suspense fallback={null}><ResultCards library={library} cards={msg.cards} files={msg.attachments || []}
+                            quote={text=>setInput(prev=>prev+(prev?'\n':'')+text)}/></React.Suspense>}
 
                         {/* Computer Activity Steps */}
                         {!!msg.computerSteps?.length && <StepList steps={msg.computerSteps} />}
@@ -1078,7 +1139,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         {sendError && (
           <div role="alert" className="px-3 py-1 text-[13px] text-red-600">
             {sendError}
-            <button type="button" disabled={busy} onClick={() => void handleSubmit()} className="ml-2 font-semibold">重试</button>
+            <button type="button" disabled={busy} onClick={() => void handleSubmit()} className="ml-2 font-semibold">{sendError.startsWith('原任务已结束') ? '按新消息发送' : '重试'}</button>
           </div>
         )}
         {pendingFiles.length > 0 && (

@@ -18,7 +18,7 @@ import {
 import type { Bot } from '../types'
 import { VaultPanel } from './VaultPanel'
 import { SkillsPanel } from './SkillsPanel'
-import { unifiedBridge, type NativePhoneStatus } from '../services/bridge'
+import { unifiedBridge, type NativePhoneStatus, type NoticeRules } from '../services/bridge'
 import {
   cloudClient,
   type CloudHealth,
@@ -81,7 +81,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onBack,
 }) => {
   const [notifyImportantOnly, setNotifyImportantOnly] = useState(true)
+  const [briefingQuiet, setBriefingQuiet] = useState(false)
   const [askBeforeSensitive, setAskBeforeSensitive] = useState(true)
+  const [noticeOpen, setNoticeOpen] = useState(false)
+  const [noticeRules, setNoticeRules] = useState<NoticeRules | null>(null)
+  const [noticeTerms, setNoticeTerms] = useState('')
+  const [noticeFilter, setNoticeFilter] = useState('')
+  const [noticeSaving, setNoticeSaving] = useState(false)
   const [storage, setStorage] = useState<CloudStorage | null>(null)
   const [cleaning, setCleaning] = useState(false)
   const [freed, setFreed] = useState<number | null>(null)
@@ -95,10 +101,34 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setShellApproval(cfg.shell_approval)
       setAskBeforeSensitive(cfg.ask_before_sensitive)
       setNotifyImportantOnly(cfg.notify_important_only)
+      setBriefingQuiet(Boolean(cfg.briefing_quiet))
     } catch {
       window.alert('保存失败，请检查云端连接')
     } finally {
       setSavingPolicy(false)
+    }
+  }
+
+  const loadNoticeRules = async () => {
+    try {
+      const rules = await unifiedBridge.importantMessages({ op: 'get' })
+      setNoticeRules(rules)
+      setNoticeTerms(rules.terms)
+    } catch {
+      /* Web or unavailable */
+    }
+  }
+
+  const saveNoticeRules = async (selected: string[], terms: string) => {
+    setNoticeSaving(true)
+    try {
+      const updated = await unifiedBridge.importantMessages({ op: 'set', selected, terms })
+      setNoticeRules(updated)
+      setNoticeTerms(updated.terms)
+    } catch {
+      window.alert('重要消息规则保存失败')
+    } finally {
+      setNoticeSaving(false)
     }
   }
 
@@ -116,12 +146,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [cloudUrl, setCloudUrl] = useState(() => cloudClient.getServerUrl())
   const [cloudToken, setCloudToken] = useState(() => cloudClient.getToken())
   const [cloudHealth, setCloudHealth] = useState<CloudHealth | null>(null)
+  const [desktopCode,setDesktopCode] = useState('')
+  const [desktops,setDesktops] = useState<{id:string;created_at:number}[] | null>(null)
+  useEffect(() => {
+    if (!desktopCode) return
+    const clear = () => setDesktopCode('')
+    const timer = window.setTimeout(clear, 119000)
+    document.addEventListener('visibilitychange',clear)
+    return () => { clearTimeout(timer); document.removeEventListener('visibilitychange',clear) }
+  },[desktopCode])
   const [cloudBusy, setCloudBusy] = useState(false)
   const [cloudNotice, setCloudNotice] = useState<string>('')
   const [shellApproval, setShellApproval] = useState(true)
   const [browserEngine, setBrowserEngine] = useState<'browser_use' | 'builtin_cdp'>('browser_use')
   const [browserUseAvailable, setBrowserUseAvailable] = useState(true)
-  const [agentEngine, setAgentEngine] = useState<'native_mcp' | 'dsh'>('native_mcp')
+  const [agentEngine, setAgentEngine] = useState<'native_mcp' | 'dsh' | null>(null)
   const [dshInstalled, setDshInstalled] = useState(false)
   const [dshBusy, setDshBusy] = useState(false)
   const [tunnelStatus, setTunnelStatus] = useState<CloudTunnelStatus | null>(null)
@@ -186,10 +225,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const h = await cloudClient.checkHealth(target)
       setCloudHealth(h)
       setCloudHasKey(h.has_api_key)
+      setAgentEngine(h.agent_engine ?? null)
+      setDshInstalled(Boolean(h.dsh?.installed))
       const cfg = await cloudClient.getConfig().catch(() => null)
       if (cfg) {
         setAskBeforeSensitive(cfg.ask_before_sensitive ?? true)
         setNotifyImportantOnly(cfg.notify_important_only ?? true)
+        setBriefingQuiet(Boolean(cfg.briefing_quiet))
         setShellApproval(cfg.shell_approval)
         setCloudHasKey(cfg.has_api_key)
         setEmailStatus(cfg.email_status || (cfg.email_configured ? 'configured' : 'unconfigured'))
@@ -232,6 +274,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       document.removeEventListener('visibilitychange', onVisibility)
     }
   }, [])
+
+  const saveAgentEngine = async (engine: 'native_mcp' | 'dsh') => {
+    if (dshBusy || cloudBusy) return
+    triggerHaptic(6)
+    setDshBusy(true)
+    try {
+      const cfg = await cloudClient.updateConfig({ agent_engine: engine })
+      if (!cfg.agent_engine) throw new Error()
+      setAgentEngine(cfg.agent_engine)
+      if (typeof cfg.dsh_installed === 'boolean') setDshInstalled(cfg.dsh_installed)
+      setCloudNotice(cfg.agent_engine === engine ? '执行内核已保存，下次任务生效' : 'DSH 暂不可用，当前使用内置引擎')
+    } catch {
+      setCloudNotice('无法确认执行内核是否已保存，请重新连接并同步云端电脑')
+    } finally {
+      setDshBusy(false)
+    }
+  }
 
   const handleConnectCloud = async (url = cloudUrl, token = cloudToken, code?: string) => {
     if (cloudBusy) return
@@ -555,6 +614,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 />
               </div>
 
+              {cloudConnected && !cloudHasKey && phoneStatus?.hasApiKey && unifiedBridge.isNativeAndroid()
+                && cloudClient.getServerUrl().startsWith('https://') &&
+                <button type="button" disabled={cloudBusy} className="text-sm text-blue-600" onClick={async()=>{
+                  setCloudBusy(true)
+                  try {
+                    if (await unifiedBridge.syncStationModel()) {
+                      setCloudHasKey(true)
+                      await refreshCloudStatus()
+                    }
+                  } catch { window.alert('请检查已保存的模型配置和工作站连接') }
+                  finally { setCloudBusy(false) }
+                }}>同步本机已保存的模型到云端</button>}
+
               {/* SafetyGate Policy */}
               <div className="mt-2.5 flex rounded-[12px] bg-[rgba(118,118,128,0.12)] p-[3px]">
                 <button
@@ -701,6 +773,43 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   一键绑定
                 </button>
               </div>
+              {cloudConnected && <div className="space-y-2 text-xs">
+                <div className="flex justify-between">
+                  <button disabled={cloudBusy} onClick={async () => {
+                    setCloudBusy(true)
+                    setDesktopCode('')
+                    try {
+                      const result = await cloudClient.desktopCode()
+                      if (!result.code) throw Error()
+                      setDesktopCode(result.code)
+                    } catch { setCloudNotice('请使用已配对手机连接支持电脑端的工作站，稍后再试') }
+                    finally { setCloudBusy(false) }
+                  }}>获取电脑配对码</button>
+                  <button onClick={async () => {
+                    try { setDesktops((await cloudClient.desktopSessions()).sessions || []) }
+                    catch { setCloudNotice('无法读取电脑会话') }
+                  }}>管理电脑会话</button>
+                </div>
+                {desktopCode && <div className="break-all rounded-xl bg-black/5 p-3">
+                  {cloudClient.getServerUrl()}/grok/ · 2 分钟内有效
+                  <strong className="block text-xl tracking-widest">{desktopCode}</strong>
+                </div>}
+                {desktops?.length===0 && <p>暂无电脑会话</p>}
+                {desktops?.map(d => <div key={d.id} className="flex justify-between">
+                  <span>电脑 · {new Date(d.created_at*1000).toLocaleString()}</span>
+                  <button className="text-red-500" onClick={async () => {
+                    try { await cloudClient.revokeDesktop(d.id); setDesktops(prev=>prev?.filter(item=>item.id!==d.id) || []) }
+                    catch { setCloudNotice('撤销失败，请刷新电脑会话') }
+                  }}>撤销</button>
+                </div>)}
+              </div>}
+              {cloudClient.savedStations().map((host,index) => <button key={host} disabled={cloudBusy}
+                className="block text-xs text-blue-600" onClick={() => {
+                  setCloudBusy(true)
+                  void cloudClient.switchStation(index).then(() => onCloudReconnected?.())
+                    .catch(() => setCloudNotice('目标工作站不可达，已保留当前连接'))
+                    .finally(() => setCloudBusy(false))
+                }}>切换到 {host}</button>)}
               {cloudConnected && <div className="flex justify-between text-xs">
                 <button onClick={() => void cloudClient.getTunnelStatus().then(async t => {
                   await navigator.clipboard.writeText(t.pairing_code)
@@ -828,26 +937,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <div className="grid grid-cols-2 gap-1.5 rounded-2xl bg-[#F2F2F7] p-1">
                     <button
                       type="button"
-                      onClick={() => {
-                        triggerHaptic(6)
-                        setAgentEngine('native_mcp')
-                        void cloudClient.updateConfig({ agent_engine: 'native_mcp' }).catch(() => {})
-                      }}
+                      disabled={dshBusy || cloudBusy}
+                      onClick={() => void saveAgentEngine('native_mcp')}
                       className={`rounded-xl py-2 text-[12px] font-semibold transition-all ${
                         agentEngine === 'native_mcp'
                           ? 'bg-white text-black shadow-xs'
                           : 'text-black/52'
                       }`}
                     >
-                      MCP+browser-use（推荐）
+                      V6 · 内置引擎
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        triggerHaptic(6)
-                        setAgentEngine('dsh')
-                        void cloudClient.updateConfig({ agent_engine: 'dsh' }).catch(() => {})
-                      }}
+                      disabled={dshBusy || cloudBusy || !dshInstalled}
+                      onClick={() => void saveAgentEngine('dsh')}
                       className={`rounded-xl py-2 text-[12px] font-semibold transition-all ${
                         agentEngine === 'dsh'
                           ? 'bg-white text-black shadow-xs'
@@ -868,7 +971,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         try {
                           const r = await cloudClient.installDsh()
                           if (r.ok) {
-                            setDshInstalled(true)
+                            const cfg = await cloudClient.getConfig()
+                            setDshInstalled(Boolean(cfg.dsh_installed))
+                            setAgentEngine(cfg.agent_engine ?? null)
                             setCloudNotice('DeepSeek Harness (DSH) 已安装就绪！')
                           } else {
                             setCloudNotice(`DSH 安装提示：${r.error || '请稍后重试（内置引擎仍可正常使用）'}`)
@@ -1385,7 +1490,133 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <span className="ios-switch-thumb" />
               </button>
             </div>
+
+            <div className="ml-[48px] h-[0.5px] bg-black/[0.08]" />
+
+            <div className="flex items-center justify-between px-4 py-3.5">
+              <div className="flex items-center gap-3 pr-3">
+                <Bell size={19} className="shrink-0 text-black/55" />
+                <div>
+                  <div className="text-[15px] font-semibold text-black">
+                    夜间免打扰（22:00–08:00）
+                  </div>
+                  <div className="text-[12px] text-black/48">
+                    例行巡检结果仍保留在对话内，夜间不触发打扰推送
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={briefingQuiet}
+                data-checked={briefingQuiet}
+                disabled={!cloudConnected || savingPolicy || cloudBusy}
+                onClick={() => void savePolicy({ briefing_quiet: !briefingQuiet })}
+                className="ios-switch"
+              >
+                <span className="ios-switch-thumb" />
+              </button>
+            </div>
           </div>
+
+          {unifiedBridge.isNativeAndroid() && (
+            <div className="apple-card overflow-hidden rounded-[22px] p-4 space-y-3">
+              <button
+                type="button"
+                aria-expanded={noticeOpen}
+                onClick={() => {
+                  const next = !noticeOpen
+                  setNoticeOpen(next)
+                  if (next) void loadNoticeRules()
+                }}
+                className="flex w-full items-center justify-between text-left"
+              >
+                <div className="flex items-center gap-3 pr-2">
+                  <Bell size={19} className="shrink-0 text-[#007AFF]" />
+                  <div>
+                    <div className="text-[15px] font-semibold text-black">
+                      重要消息通知守卫
+                    </div>
+                    <div className="text-[12px] text-black/48">
+                      自动屏蔽验证码 · 锁屏隐藏原文 · 点开核对不静默上传
+                    </div>
+                  </div>
+                </div>
+                <span className="shrink-0 text-xs font-medium text-[#007AFF]">
+                  {noticeOpen ? '收起' : '配置'}
+                </span>
+              </button>
+
+              {noticeOpen && noticeRules && (
+                <div className="space-y-3 border-t border-black/[0.08] pt-3 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="text-black/65">
+                      通知读取权限：{noticeRules.access ? '已开启' : '未开启'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void unifiedBridge.importantMessages({ op: 'open_access' }).then(setNoticeRules)}
+                      className="apple-press rounded-full bg-[#007AFF]/10 px-3 py-1 font-semibold text-[#007AFF]"
+                    >
+                      {noticeRules.access ? '检查权限' : '去授权'}
+                    </button>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="font-medium text-black/65">关注关键词（顿号或逗号分隔）</label>
+                    <input
+                      type="text"
+                      value={noticeTerms}
+                      onChange={(e) => setNoticeTerms(e.target.value)}
+                      onBlur={() => void saveNoticeRules(noticeRules.selected, noticeTerms)}
+                      placeholder="截止、改期、取消、变更、紧急、务必、请确认"
+                      className="w-full rounded-xl bg-black/[0.05] px-3 py-2 text-[13px] text-black outline-none"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="font-medium text-black/65">
+                        监控应用（已选 {noticeRules.selected.length} 个）
+                      </span>
+                      <input
+                        type="search"
+                        value={noticeFilter}
+                        onChange={(e) => setNoticeFilter(e.target.value)}
+                        placeholder="筛选应用…"
+                        className="w-32 rounded-lg bg-black/[0.05] px-2 py-1 text-xs outline-none"
+                      />
+                    </div>
+                    <div className="max-h-40 space-y-1 overflow-y-auto rounded-xl bg-black/[0.03] p-2">
+                      {noticeRules.apps
+                        .filter((app) => !noticeFilter.trim() || app.label.toLowerCase().includes(noticeFilter.trim().toLowerCase()))
+                        .slice(0, 60)
+                        .map((app) => {
+                          const checked = noticeRules.selected.includes(app.id)
+                          return (
+                            <label key={app.id} className="flex items-center justify-between rounded-lg px-2 py-1.5 active:bg-black/5">
+                              <span className="truncate pr-2 text-[13px] text-black/85">{app.label}</span>
+                              <input
+                                type="checkbox"
+                                disabled={noticeSaving}
+                                checked={checked}
+                                onChange={() => {
+                                  const next = checked
+                                    ? noticeRules.selected.filter((x) => x !== app.id)
+                                    : [...noticeRules.selected, app.id]
+                                  void saveNoticeRules(next, noticeTerms)
+                                }}
+                                className="h-4 w-4 accent-[#007AFF]"
+                              />
+                            </label>
+                          )
+                        })}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>

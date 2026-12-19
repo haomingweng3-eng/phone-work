@@ -27,6 +27,7 @@ data class RouterInput(
             "微信", "美团", "淘宝", "拼多多", "小红书", "抖音", "高德地图", "高德",
             "滴滴", "支付宝", "铁路12306", "12306", "携程", "去哪儿", "飞猪",
             "京东", "饿了么", "大众点评", "哔哩哔哩", "B站", "知乎", "微博", "QQ",
+            "i山大",
         )
     }
 }
@@ -52,7 +53,7 @@ object TaskRouter {
     private val EXPLICIT_PHONE_KEYWORDS = Regex("在手机上|用手机|手机上|手机里|手机打开|本机打开|在安卓上", RegexOption.IGNORE_CASE)
     private val CLOUD_LOGIN_KEYWORDS = Regex("登录|登入|注册|扫码|二维码|账号密码|密码箱|验证码", RegexOption.IGNORE_CASE)
     private val CLOUD_KEYWORDS = Regex("pdf|word|excel|ppt|做表|表格|文档|报告|清单|邮件草稿|发邮件|邮件|邮箱|网页|网站|代码|脚本|训练|显存|loss|watchdog|调研|比价表|定时盯|后台监控", RegexOption.IGNORE_CASE)
-    private val PHONE_COMPLEX_KEYWORDS = Regex("加购|下单|点外卖|打车|发微信|微信群|朋友圈|点赞|评论|收藏|在手机上|用手机|手机打开|查订单|回微信")
+    private val PHONE_COMPLEX_KEYWORDS = Regex("加购|下单|点外卖|打车|发微信|微信群|朋友圈|点赞|评论|收藏|在手机上|用手机|手机上|手机里|手机打开|查订单|回微信|i山大|课表|课程表|什么课|有没有课", RegexOption.IGNORE_CASE)
 
     fun route(input: RouterInput): RouteDecision {
         val text = input.text.trim()

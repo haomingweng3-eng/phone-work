@@ -1,0 +1,28 @@
+[Unit]
+Description=Phone Work private workstation
+After=network-online.target
+
+[Service]
+User=grokbot
+Group=grokbot
+WorkingDirectory=/opt/phonework/current/cloud-backend
+Environment="PATH=/opt/phonework/.venv/bin:/opt/phonework/node/bin:/usr/bin:/bin"
+Environment=GROKBOT_PRIVATE=1 GROKBOT_HOST=127.0.0.1 GROKBOT_AUTO_TUNNEL=0
+Environment=GROKBOT_DATA_DIR=/var/lib/grokbot/data GROKBOT_WORKSPACE_DIR=/var/lib/grokbot/workspace
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/phonework/browsers PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=-/etc/phonework.env
+EnvironmentFile=-/opt/phonework/current/desktop.env
+ExecStart=/opt/phonework/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 18870 --workers 1 --no-access-log --log-level warning
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/grokbot
+MemoryMax=5600M
+TasksMax=512
+
+[Install]
+WantedBy=multi-user.target

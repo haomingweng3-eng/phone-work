@@ -4,6 +4,7 @@ import json
 import re
 
 READ_MCP = {
+    "travel": {"search_hotels","flight_link","map_link"},
     "websearch": {"web_search", "news_search"}, "fetch": {"fetch_webpage"},
     "12306": {"query_train_tickets", "get_current_date"}, "weather": {"get_weather"},
     "finance": {"convert_currency", "get_stock_quote", "get_crypto_price"},

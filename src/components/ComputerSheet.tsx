@@ -27,12 +27,15 @@ import { cloudClient } from '../services/cloudClient'
 import type { Bot } from '../types'
 import { luminousTintStyle, triggerHaptic } from '../utils/appleMotion'
 
+import { freeze, FrameCrop } from './FrameCrop'
+
 interface ComputerSheetProps {
   bot: Bot
   threadId?: string
   runId?: string
   initialTakeover?: boolean
   cloudConnected?: boolean
+  onCrop: (file: File) => void
   onClose: () => void
   onHandBack: () => void
 }
@@ -52,7 +55,7 @@ export const ComputerSheet: React.FC<ComputerSheetProps> = ({
   runId,
   initialTakeover = false,
   cloudConnected = false,
-  onClose,
+  onClose, onCrop,
   onHandBack,
 }) => {
   const [target] = useState<'browser'>('browser')
@@ -86,6 +89,7 @@ export const ComputerSheet: React.FC<ComputerSheetProps> = ({
 
   // Input bars
   const [remoteText, setRemoteText] = useState('')
+  const [crop,setCrop] = useState<HTMLCanvasElement>()
   const imgRef = useRef<HTMLImageElement | null>(null)
 
   // Touch gesture tracking (trackpad + pinch-zoom + pan)
@@ -433,6 +437,7 @@ export const ComputerSheet: React.FC<ComputerSheetProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex flex-col bg-[#0A0A0D] text-white select-none">
+      {crop && <FrameCrop frame={crop} cancel={()=>setCrop(undefined)} attach={onCrop}/>}
       {/* Compact Pro Remote Desktop Top Bar */}
       <div className="safe-top-pad flex items-center justify-between gap-2 border-b border-white/10 bg-[#141418]/95 px-3 pb-2.5 backdrop-blur-md">
         <div className="flex min-w-0 items-center gap-2">
@@ -782,6 +787,10 @@ export const ComputerSheet: React.FC<ComputerSheetProps> = ({
             {dockExpanded ? <ChevronDown size={18} /> : <ChevronUp size={18} />}
           </button>
 
+          {!isTakeover && localStorage.getItem('pw.crop') !== 'off' &&
+            <button type="button" disabled={!frameUrl || !wsConnected || checking}
+              className="apple-press min-h-[44px] rounded-full bg-white/12 px-3 text-xs font-semibold disabled:opacity-40"
+              onClick={()=>{ if(imgRef.current) setCrop(freeze(imgRef.current)) }}>框选提问</button>}
           {isTakeover ? (
             <button
               type="button"

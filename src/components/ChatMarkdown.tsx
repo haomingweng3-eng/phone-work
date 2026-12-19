@@ -1,3 +1,4 @@
+import { openHotelLink } from '../services/bridge'
 import React from 'react'
 
 /**
@@ -40,6 +41,7 @@ function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
           <a
             key={`${keyPrefix}-a-${idx++}`}
             href={lm[2]}
+            onClick={e=>openHotelLink(e,lm[2],lm[1])}
             target="_blank"
             rel="noreferrer"
             className="font-medium text-[#007AFF] underline decoration-[#007AFF]/35 underline-offset-2"

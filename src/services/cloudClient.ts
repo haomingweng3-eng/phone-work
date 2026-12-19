@@ -137,6 +137,7 @@ export interface FilePreview {
 }
 
 export interface CloudArtifact {
+  latest_version?: number
   series_id?: string
   version?: number
   excerpt?: string
@@ -180,6 +181,7 @@ export interface CloudStorage {
 export interface CloudConfigState {
   ask_before_sensitive: boolean
   notify_important_only: boolean
+  briefing_quiet?: boolean
   base_url: string
   model: string
   vision_model: string
@@ -253,7 +255,25 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
 }
 
+type Station = { host: string; token: string }
 class CloudComputerClient {
+  private stations: Station[] = []
+  private workstation = ''
+  savedStations() { return this.stations.map(s => s.host) }
+  async switchStation(index: number) {
+    const station = this.stations[index]
+    if (!station) throw new Error('工作站不存在')
+    return this.connect(station.host, station.token)
+  }
+  async pending(thread: string) {
+    const {outbox} = await import('./outbox')
+    return outbox(this.host + '/' + this.workstation, this.token, thread)
+  }
+  receipt(thread: string, nonce: string) {
+    return this.request<{message_id:string|null; run_id?:string; mode?:string}>(
+      '/api/threads/' + encodeURIComponent(thread) + '/receipts/' + encodeURIComponent(nonce),
+      {cache:'no-store', signal:AbortSignal.timeout(8000)})
+  }
   // Capture one server per WebView lifetime. Pending requests cannot follow a host switch.
   private host = inferDefaultServerUrl().replace(/\/+$/, '')
   private token = ''
@@ -264,6 +284,7 @@ class CloudComputerClient {
       const saved = await unifiedBridge.connection()
       if (saved) {
         const data = JSON.parse(saved)
+        this.stations = data.others || []
         this.host = data.host
         this.token = data.token
       } else if (legacy && this.host) {
@@ -275,6 +296,7 @@ class CloudComputerClient {
       const saved = localStorage.getItem('grokbot_connection_v2')
       if (saved) {
         const data = JSON.parse(saved)
+        this.stations = data.others || []
         this.host = data.host
         this.token = data.token
       } else this.token = legacy
@@ -309,7 +331,9 @@ class CloudComputerClient {
       const snapshot = await probe('/api/bootstrap?view=summary', {headers})
       if (!health.ok || health.service !== 'grokbot-cloud-computer' || !Array.isArray(snapshot.bots) ||
           !Array.isArray(snapshot.threads)) throw new Error('工作站版本不兼容')
-      const connection = JSON.stringify({ host, token })
+      const previous = [{host:this.host,token:this.token},...this.stations]
+      const others = previous.filter(s => s.host && s.token && s.host !== host)
+      const connection = JSON.stringify({ host, token, ...(others.length ? {others} : {}) })
       if (unifiedBridge.isNativeAndroid()) {
         if (await unifiedBridge.connection(connection) !== connection) throw new Error('密钥保存失败')
       } else localStorage.setItem('grokbot_connection_v2', connection)
@@ -320,6 +344,15 @@ class CloudComputerClient {
     }
   }
 
+  desktopCode() {
+    return this.request<{code:string; expires_in:number}>('/api/devices/desktop-code',{method:'POST'})
+  }
+  desktopSessions() {
+    return this.request<{sessions:{id:string; created_at:number}[]}>('/api/devices/desktops')
+  }
+  revokeDesktop(id:string) {
+    return this.request('/api/devices/desktops/'+encodeURIComponent(id),{method:'DELETE'})
+  }
   resetDevices() { return this.request('/api/devices/reset', {method:'POST'}) }
   markRead(id: string) { return this.request('/api/notifications/' + encodeURIComponent(id) + '/read', {method:'POST'}) }
   attention() { return this.request<(SearchHit & {status:string})[]>('/api/attention') }
@@ -415,7 +448,9 @@ class CloudComputerClient {
   }
 
   async bootstrap(): Promise<Record<string, unknown>> {
-    return this.request<Record<string, unknown>>('/api/bootstrap?view=summary')
+    const data = await this.request<Record<string, unknown>>('/api/bootstrap?view=summary')
+    this.workstation = String(data.workstation_id || '')
+    return data
   }
 
   getStorage() {
@@ -593,6 +628,7 @@ class CloudComputerClient {
   }
 
   async createBot(payload: {
+    appearance?: import('../types').Bot['appearance']
     name: string
     shape: string
     color: string
@@ -639,12 +675,13 @@ class CloudComputerClient {
     await this.request(`/api/threads/${encodeURIComponent(threadId)}/clear?confirm=true`, { method: 'POST' })
   }
 
-  async uploadFile(file: File, threadId?: string, botId?: string, projectId?: string): Promise<CloudArtifact> {
+  async uploadFile(file: File, threadId?: string, botId?: string, projectId?: string, uploadId?: string): Promise<CloudArtifact> {
     const base = this.getServerUrl()
     if (!base) throw new Error('尚未配置云端电脑地址')
     const form = new FormData()
     form.append('file', file)
     const params = new URLSearchParams()
+    if (uploadId) params.set('upload_id',uploadId)
     if (projectId) params.set('project_id', projectId)
     if (threadId) params.set('thread_id', threadId)
     if (botId) params.set('bot_id', botId)
@@ -663,11 +700,14 @@ class CloudComputerClient {
     text: string,
     attachments: string[] = [],
     clientMessageId?: string,
+    run?: string,
   ): Promise<{ mode: 'started' | 'steered'; run_id: string; message: Record<string, unknown> }> {
     return this.request(`/api/threads/${encodeURIComponent(threadId)}/messages`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, attachments, client_message_id: clientMessageId }),
+      signal: AbortSignal.timeout(20000),
+      body: JSON.stringify({ text, attachments, client_message_id: clientMessageId,
+        ...(run ? {intent:'steer', expected_run_id:run} : {}) }),
     })
   }
 
