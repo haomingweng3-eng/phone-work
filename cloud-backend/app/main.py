@@ -471,15 +471,14 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
         from .diagnostics import run_checks
         return await run_checks(container)
 
-    if private and os.getenv("GROKBOT_DESKTOP") == "1":
-        @app.get("/api/motion/{name}")
-        def motion(name: str):
-            path = Path(__file__).resolve().parents[2] / "desktop" / "motion" / name
-            if name not in {"open-bot.js", "spec.js", "player.js"} or not path.is_file():
-                raise HTTPException(404)
-            data = path.read_bytes().replace(b"canvas.clientWidth * devicePixelRatio",
-                                             b"canvas.clientWidth * Math.min(2,devicePixelRatio)")
-            return Response(data, media_type="application/javascript", headers={"Cache-Control": "private,max-age=86400"})
+    @app.get("/api/motion/{name}")
+    def motion(name: str):
+        path = Path(__file__).resolve().parents[2] / "desktop" / "motion" / name
+        if name not in {"open-bot.js", "spec.js", "player.js"} or not path.is_file():
+            raise HTTPException(404)
+        data = path.read_bytes().replace(b"canvas.clientWidth * devicePixelRatio",
+                                         b"canvas.clientWidth * Math.min(2,devicePixelRatio)")
+        return Response(data, media_type="application/javascript", headers={"Cache-Control": "private,max-age=86400"})
 
     @app.get("/api/health", dependencies=[Depends(check_auth)])
     async def health():
@@ -1432,7 +1431,7 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
         page["revisions"] = store.list_revisions(page["id"])
         return {"page": page}
 
-    @app.get("/api/pages/{page_id}/view")
+    @app.get("/api/pages/{page_id}/view", dependencies=[Depends(check_auth)])
     async def view_page(page_id: str):
         from fastapi.responses import HTMLResponse
         store = _pages_store()
@@ -1441,7 +1440,7 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
             raise HTTPException(404, "页面不存在")
         return HTMLResponse(store.render_page_html(page))
 
-    @app.post("/api/pages/{page_id}/comment")
+    @app.post("/api/pages/{page_id}/comment", dependencies=[Depends(check_auth)])
     async def comment_page(page_id: str, payload: dict[str, Any]):
         try:
             cmt = _pages_store().add_comment(
@@ -1456,7 +1455,7 @@ def create_app(settings: CloudSettings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
-    @app.post("/api/pages/{page_id}/action")
+    @app.post("/api/pages/{page_id}/action", dependencies=[Depends(check_auth)])
     async def action_page(page_id: str, payload: dict[str, Any]):
         try:
             page = _pages_store().apply_action(
